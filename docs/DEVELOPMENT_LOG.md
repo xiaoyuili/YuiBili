@@ -1806,3 +1806,225 @@ CalledFromWrongThreadException: Only the original thread that created a view hie
 - 同一 `term-1` 常驻 `:app:assembleRelease :app:testDebugUnitTest :app:lintRelease --offline` 构建通过；24 类 157 项测试，0 失败/错误/跳过；Release Lint 0 errors、259 warnings，`git diff --check` 通过。无自动化 UI；正式构建依赖先前用户验收过的源码与本轮静态/构建验证。
 - 正式 APK `YuiBili-v1.1.0-arm64-v8a.apk`：3,389,255 字节，SHA-256 `68b58eb1d411c169630e91fdaa9d6fde2c94ef987ba7296d5b2825395c2ec965`。v1/v2 签名通过，证书 SHA-256 与已发布 v1.0.0 完全一致，可覆盖升级；已核对包名、10100/1.1.0、非 debuggable 和单 DEX，R8 映射已在本地归档。
 - 源码、`v1.1.0` 标签和 GitHub Release 由本轮发布流程继续推送；Release 附正式 APK、`SHA256SUMS.txt` 及中文更新说明。
+
+## 全屏控制面板右侧合集入口改版（2026-12-12，Debug 待真机验收）
+
+用户反馈全屏右侧合集按钮观感差。原实现是 34×52 竖向胶囊，内部同时画「左指折线箭头 + 三条列表线」，两种语义挤在一起容易被读成返回列表；底色 `0x7314161B` 偏暖，与底部倍速/画质胶囊的中性黑不一致。
+
+- `VideoDetailActivity.buildSeasonEntryButton()` 改为 42dp 圆形玻璃钮：`Ds.circle(0x59000000, 0x2EFFFFFF, Ds.hairline(...))`，与底部胶囊同一套中性黑 + 微描边；图标换成「实心播放三角 + 三条列表线」，只保留播放列表语义，去掉与返回键混淆的箭头。描边 1.7dp、图标色 `0xF2FFFFFF`，与 `FullscreenIcon` / `NextEpisodeIcon` 的 2dp 描边视觉重量对齐。
+- 布局参数从 `dp(34) × dp(52)`、`rightMargin = dp(10)` 改为 `dp(42) × dp(42)`、`rightMargin = dp(14)`，与其他控件保持同一视觉节奏。
+- `onDraw` 中 Paint / Path 全部为成员字段，只做 `rewind()`，无对象分配；按压反馈沿用 `Ds.bindPressFeedback(this, 0.90f)`。
+- 自绘配色为播放器专属视觉，沿用该文件既有的硬编码白色系写法（与 `PlayPauseIcon` / `FullscreenIcon` 一致），未引入 `Ds.colors` 主题色，避免深色播放器上出现浅色主题色。
+
+验证：常驻 `959617b4` 会话 `BUILD SUCCESSFUL in 32s`，无编译错误与新增告警。Debug APK 11,369,418 字节，SHA-256 `12fda10e028cca63044f269f9e92897ebb5d8cc7154c14260d0ac671c9c7cb51`；`aapt2 dump badging` 确认包名 `com.yuilittle.bili.debug`、label `YuiBili Debug`、debuggable。手机经 Shizuku `pm install -r -t` 返回 `Success`，已安装 `base.apk` 哈希与产物一致。未运行自动化 UI，圆形按钮的最终观感与按压手感待用户真机验收；未提交、未推送。
+
+### 追加修正：去掉底板，改为纯图标（同日，用户反馈后）
+
+用户明确反馈不需要背景板/按钮底板：「直接跟右上角那个听视频图标一样，不要背景不更好一点吗」，并指出倍速、画质的胶囊底板同样多余。AI 倾向给图标加底板属于过度装饰，此处按用户判断纠正。
+
+- `buildSeasonEntryButton()` 删除 `Ds.circle(...)` 背景，改为与右上角 `BackgroundPlayIcon` 一致的纯白描边图标：无 background、描边 1.85dp、`Color.WHITE`，按压反馈 `0.88f` 与 `BackgroundPlayIcon` 对齐。尺寸由 42×42 改为 38×38dp，与听视频图标完全同规格；`rightMargin` 保持 `dp(14)`。
+- `speedBtn` / `qualityBtn` 删除 `Ds.pill(..., 0x33000000, 0x2EFFFFFF)` 背景，`minWidth` 由 40/46（紧凑）与 48/56（全屏）改为 0，左右内边距收紧到 `dp(4)`，让文字直接浮在底部暗角上。
+- 结论性约定：播放器控制层内的次要控件优先用纯图标 + 底部暗角承载对比度，不叠底板；仅当文字必须脱离暗角可读时才考虑容器。
+
+验证：常驻 `959617b4` 会话 `BUILD SUCCESSFUL in 11s`。Debug APK 11,369,285 字节，SHA-256 `8cbed6d91df9f81a167fe8bd9576a0408d210a730238bdd0b4dbb97d4ff73f10`；手机 Shizuku `pm install -r -t` 返回 `Success`，已安装 `base.apk` 哈希与产物一致（`lastUpdateTime=2026-12-12 22:07:28`）。临时传包终端已关闭，常驻构建终端保留。未提交、未推送。
+
+### 追加：倍速/画质放大并拉开间距（同日，用户反馈后）
+
+用户反馈全屏倍速与画质去掉底板后挤得太近，要求放大一点点并加一点间隔。
+
+- `applyControlSizing()` 中两按钮高度由 `26/30` 提到 `28/32`（紧凑/全屏），字号由 `11/12` 提到 `11.5/13`，左右内边距由固定 `dp(4)` 改为紧凑 `dp(4)`、全屏 `dp(6)`。
+- 倍速右侧间距由 `6/8` 提到 `12/16`，全屏下与画质拉开明显间隔；画质右侧间距保持 `6/8`，与全屏按钮不贴边。
+
+验证：常驻 `959617b4` 会话 `BUILD SUCCESSFUL in 8s`。Debug APK 11,369,326 字节，SHA-256 `2d40046a11fedacf9c261408894a0504aa8340dd52683189150c2dff3d1975e8`。
+- 手机：Shizuku `pm install -r -t` 返回 `Success`，已安装 `base.apk` 哈希一致，`lastUpdateTime=2026-12-12 22:14:20`。
+- 平板：容器内无 adb，经用户授权从 Debian 源安装 arm64 版 `adb`（1:34.0.5-12，官方 platform-tools 为 x86_64 不可用）。`adb pair 192.168.1.136:44147` 配对成功后，用户提供连接端口 `33267`，`adb connect` + `install -r -t` 返回 `Success`，已安装 `base.apk` 哈希与产物一致，`lastUpdateTime=2026-12-12 22:12:31`。已 `adb disconnect`。
+- 注意：每次独立 Bash 调用都会重启 adb 守护进程导致无线连接丢失，连接与安装须写在同一条命令里。
+- 临时传包终端已关闭，常驻构建终端保留。未提交、未推送。
+
+## 全屏视频截图功能（2026-12-12，Debug 待真机验收）
+
+用户需求：全屏控制面板中间左侧加相机图标按钮，点击截取当前画面并暂停视频，弹窗预览；可选是否保留弹幕；记住用户选择。
+
+实现前向用户确认了三点：关闭弹窗后自动继续播放（若截图前正在播放）、首次默认不保留弹幕、手机端两个圆形按钮与图片垂直居中。
+
+### 实现
+
+- 新增 `ScreenshotSettingsStore.kt`：`bili_screenshot` 偏好，键 `keep_danmaku`，默认 `false`，进程内缓存 + SharedPreferences 持久化。
+- 新增 `ScreenshotUi.kt`：`SaveImageIcon`（相框 + 山峦 + 太阳）、`TrashIcon`（桶盖 + 提手 + 桶身 + 竖纹）、`ScreenshotDanmakuToggle`（文案 + 自绘胶囊开关，避免引入 Material Switch 的 Ripple 与阴影）。
+- `VideoDetailActivity`：
+  - `buildScreenshotButton()` 纯白描边相机图标，38×38dp，无底板，`Ds.bindPressFeedback(this, 0.88f)`，与右侧合集入口镜像对称；`updateSeasonEntryVisibility()` 中仅全屏显示。
+  - `captureScreenshot()` 用 `PixelCopy.request(window, ...)` 抓窗口合成画面，这是唯一能同时拿到 SurfaceView 视频帧与弹幕层的方案（Android 7.x 无 PixelCopy 时退化为 `decorView.draw()`，SurfaceView 区域可能为黑）。不保留弹幕时先临时把 `danmakuView` 置 `INVISIBLE`，抓完立刻恢复。
+  - 截图前**必须无动画地立即隐藏控制层**：`hideControls()` 带 220ms 淡出，直接调用会把半透明控件截进图里，因此改为 `animate().cancel()` + 直接 `GONE`。
+  - 弹窗：平板为「预览在上 + 开关居中 + 两按钮横排（左保存右删除）」；手机为「图片左 + 按钮竖排右侧（上保存下删除）+ 开关在图片下方」。预览高度平板取屏幕高 42%（限 180~420dp），手机固定 200dp。宽度走 `LayoutMode.applyDialogWidth`（平板 560 / 手机 420，边距 40）。
+  - `resumeAfterScreenshot()` 仅在截图前正在播放且 Activity 可见、未结束时恢复播放。
+  - `saveScreenshotToGallery()` 复用项目既有的 MediaStore 写法（Pictures/YuiBili，Android 10+ 走 IS_PENDING，旧系统走文件 + 媒体扫描），文件名 `YuiBili截图_yyyyMMdd_HHmmss.png`。
+
+### 已知取舍
+
+- 弹幕是否保留由截图时的设置决定；在弹窗里改开关只影响后续截图，当前预览图不会重新生成（避免重复抓帧带来的闪烁）。
+- 截图取自整个窗口，因此包含视频区域外的黑边/画面比例留白，不做裁剪。
+
+验证：常驻构建终端 `959617b4` 被系统回收后，按 BUILD_GUIDE 重启为 `bb547ffd`，`BUILD SUCCESSFUL`。Debug APK 11,379,176 字节，SHA-256 `06e094819ff60ba782dfccd460889ac9eb84f345be80dfcabe5c127bc17120ed`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`，两端已安装 `base.apk` 哈希与产物一致。未运行自动化 UI，截图内容正确性、弹幕取舍、双端布局与按钮手感待用户真机验收。未提交、未推送。
+
+### 崩溃修复：截图后闪退回首页（同日）
+
+用户反馈点击截图直接闪退回首页。`logcat -b crash` 定位到：
+
+```
+java.lang.RuntimeException: Canvas: trying to use a recycled bitmap
+  at android.graphics.drawable.BitmapDrawable.draw(BitmapDrawable.java:556)
+  at android.widget.ImageView.onDraw(ImageView.java:1451)
+```
+
+根因：`dismissScreenshotDialog()` 与 `setOnDismissListener` 中手动 `bitmap.recycle()`，但弹窗窗口的退出帧仍在绘制 `ImageView` 引用的同一 Bitmap，导致下次绘制抛 `RuntimeException`。Bitmap 自 Android 3.0 起由 GC 管理，手动 `recycle()` 既无必要也会造成这类悬空引用。
+
+修正：移除全部 `screenshotBitmap?.recycle()` 与失败分支的 `bitmap.recycle()`，改为只置空引用，交给 GC 回收。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,379,208 字节，SHA-256 `e545a0fd2e6c76753de1b29b1cc6608f9b7bae08d83813f0ab73e7dfabc35e2e`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。已 `logcat -c` 清空崩溃日志，便于用户复测后抓取新日志。未提交、未推送。
+
+### 截图重做：只截视频帧、裁掉画面外弹幕、UI 改为勾选条（同日）
+
+用户指出上一版截图根本不对，三点问题：把控制面板和视频外黑边一起截了；视频画面是空白；弹幕包含了视频区域外的部分。同时给出了明确的 UI 方案。
+
+根因与修正：
+
+1. **画面空白**：原先用 `PixelCopy.request(window, ...)` 抓窗口，该方式在本设备上抓不到 SurfaceView 内容。改为 `playerView.videoSurfaceView as SurfaceView` 后 `PixelCopy.request(surfaceView, ...)`，直接抓视频 Surface。
+2. **不含黑边与控制层**：`getVideoSurfaceView()` 返回的 SurfaceView 由 `AspectRatioFrameLayout` 按视频比例测量，尺寸即视频画面本身，天然不含黑边；抓 Surface 也不会带任何覆盖层。
+3. **只保留画面内弹幕**：弹幕层铺满整个播放器（含黑边区域）。新增 `drawDanmakuOnto()`，用 `getLocationOnScreen` 求出视频画面相对弹幕层的偏移，`canvas.clipRect` 裁到视频矩形内再 `danmaku.draw(canvas)`，并做 `bitmap/视频尺寸` 的等比映射。不保留弹幕时直接跳过合成，不再用 INVISIBLE 切换。
+4. **Android 7.x**：无 PixelCopy，明确提示「当前系统版本不支持视频截图」，不再退化为错误的窗口绘制。
+
+UI 按用户指定方案重做：
+
+- 截图与下方勾选条同宽、圆角对齐，拼成一张完整卡片（`shotCard`，`Ds.Radius.card`）；勾选条是卡片下半部分，与截图之间无缝隙。
+- 勾选条中央为「方框 + 勾」+「保留弹幕」文字，整行可点。不再使用胶囊开关——用户明确要求不用开关，改用常见协议勾选样式。
+- 两个圆形半透明按钮完全独立于截图卡片，在下方横排（左保存、右删除），平板 46dp/间距 32dp，手机 42dp/间距 24dp。
+- 弹窗宽度平板 620dp、手机 420dp，仍走 `LayoutMode.applyDialogWidth`。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,379,154 字节，SHA-256 `546e44ac1ff4ec426b656c90d82993499c7290b5f61c4a1b57ecd02f005ed161`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`，手机已安装 base.apk 哈希一致。已 `logcat -c`。未提交、未推送。
+
+### 截图弹窗布局修正：白边、顶部圆角、手机端溢出（同日）
+
+用户附平板实拍反馈三个显示问题：截图上边也有圆角（只要求下边矩形圆角）；上下出现大片白边；手机端截图占满屏幕、按钮被挤出屏幕外看不到。
+
+根因：
+
+1. **上下白边**：`ImageView` 用 `WRAP_CONTENT` 高度，测量时拿到的是位图原始像素高（1080p ≈ 540dp），远大于 620dp 宽画面按比例应有的高度，`FIT_CENTER` 把图缩在中间、上下露出卡片背景色。
+2. **顶部圆角**：`shotCard` 整张卡片套了 `Ds.Radius.card`，四角全圆，包括截图顶部。
+3. **手机端占满屏幕**：同一个高度问题——预览高度过大，把下方按钮行推出可视区域。
+
+修正：
+
+- 按位图真实宽高比显式计算预览尺寸：`previewH = min(dialogW * ratio, 屏高 * 0.60(平板)/0.52(手机))`，`previewW = min(dialogW, previewH / ratio)`，两者同时固定给 `ImageView`，不再依赖 `WRAP_CONTENT`。
+- 去掉截图上的 `Ds.card` 背景与圆角，`ImageView` 只显示视频帧。
+- 勾选条背景改为自定义 `GradientDrawable`，`cornerRadii` 只给下边两角 `Ds.Radius.card`，上边两角为 0，与截图无缝拼接；勾选条与截图同宽（都用 `previewW`）。
+- 按钮行改 `WRAP_CONTENT` + `gravity = CENTER_HORIZONTAL`，不再撑满整行。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,379,509 字节，SHA-256 `48b038a920aa8e1f94a9544fb894409c0d195f79c843b0975894e36be585b099`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。未提交、未推送。
+
+### 截图勾选条配色与高度调整（同日）
+
+用户要求：勾选条矩形改黑底、文字改白、未勾选方框改白，勾选后仍保留粉色；随后补充「高度偏高，显得突兀，字体和方框不用改大小，紧凑一点」。
+
+- `showScreenshotDialog()` 中勾选条背景色由 `c.surface` 改为 `0xF214161B`（播放器深色底），仍只圆下边两角。
+- `ScreenshotDanmakuToggle` 标签文字由 `Ds.colors.text` 改为 `Color.WHITE`；未勾选方框描边由 `c.subtle` 改为 `Color.WHITE`；勾选态保持 `c.accent` 填充 + `c.onAccent` 对勾。
+- 勾选条上下内边距由 9dp 收到 6dp，字体 13sp 与 17dp 方框保持不变，整体更紧凑。
+- 补充 `import android.graphics.Color`。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,379,431 字节，SHA-256 `67c367bec1b90805726d33d5d162597a39b012e5dd49b3f8bcab51e9f6995a71`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。未提交、未推送。
+
+### 截图勾选与实际结果不一致修正（同日）
+
+用户反馈：上次勾选「保留弹幕」后，本次即使取消勾选，保存的图仍带弹幕；反之不勾选时也无法让本次带弹幕。原因是弹幕在 `PixelCopy` 回调里一次性合成进 Bitmap，之后勾选只改偏好、不重新合成，预览与保存都用那张固定图。
+
+改为「原始帧 + 按需合成」：
+
+- 新增 `screenshotRawBitmap` 保留不含弹幕的原始视频帧，`screenshotBitmap` 保存当前合成结果，`screenshotPreview` 持有预览 `ImageView`。
+- 新增 `composeScreenshot(raw, keepDanmaku)`：从原始帧 `copy(ARGB_8888, true)` 后按需叠加弹幕，绝不修改原始帧。
+- 新增 `applyScreenshotDanmaku(keepDanmaku)`：勾选变化时立即重新合成并刷新预览。
+- `onScreenshotCaptured(raw)` 只保存原始帧，首次合成按当前偏好进行。
+- `saveScreenshotToGallery()` 改为读取最新 `screenshotBitmap`，不再使用弹窗创建时的旧引用，保证保存内容与预览一致。
+- 弹窗关闭时清空 `screenshotRawBitmap` / `screenshotPreview`。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,379,653 字节，SHA-256 `664c40768aaa1ceff68bcbffb3449f3a58228586df854223406e7ba6760f2a8e`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。未提交、未推送。
+
+### 截图保存改为后台写入 + 按钮旋转加载（同日）
+
+用户反馈点「保存到相册」后要等一会儿才进相册，并询问原因。原因是 `bitmap.compress(PNG, 100, ...)` 与 MediaStore 写入全在主线程同步执行：1080p 帧约 200 万像素，PNG 编码在这种画面下通常需几百毫秒到一两秒，期间主线程被占住。
+
+用户选择「点保存后按钮显示旋转加载动画，保存结束再关闭弹窗」。
+
+- 新增 `ShotActionButton`（FrameLayout 子类）：默认显示图标，`setLoading(true)` 时隐藏图标、显示 `SpinnerRing` 并屏蔽重复点击。
+- 新增 `SpinnerRing`：单段 280° 弧线，`ValueAnimator` 0→360 匀速 900ms 循环；`MotionTokens.isReduced` 为 true 时不旋转，仅静止显示弧线；`onDetachedFromWindow` 取消动画。
+- `saveScreenshotToGallery(saveBtn)` 改为：主线程做存储权限前置检查（Android 10 以下），按钮进入加载态，`screenshotIo` 单线程池执行 `writeScreenshot()`，完成后回主线程弹 Toast 并关闭弹窗；失败则恢复按钮态并提示。
+- `writeScreenshot()` 抽出实际写入逻辑，MediaStore 分支失败时删除占位记录再抛出。
+- 新增 `screenshotIo` 单线程 daemon 线程池（`YuiBiliScreenshotIo`）。
+- 删除旧的 `buildShotActionButton()`。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,381,410 字节，SHA-256 `83cb1f602672f1d67410f9abcacb11e7ef98464cb1d036e82e6cb1a1e682a48e`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。未提交、未推送。
+
+### 修正：按钮消失（类被误插入方法内部）
+
+上一轮新增 `ShotActionButton` / `SpinnerRing` 时，`old_string` 匹配区域吞掉了 `showScreenshotDialog()` 的收尾大括号，导致两个类被嵌进方法体内部。Kotlin 允许局部类声明，编译可通过，但 `ShotActionButton` 只在方法内可见，`saveScreenshotToGallery(saveBtn: ShotActionButton)` 等方法级引用在类作用域解析失败，最终表现为弹窗下方两个按钮不显示。
+
+修正：把两个类从方法内整体移出，追加到文件末尾（`VideoDetailActivity` 类外），`dismissScreenshotDialog()` 等成员方法保持在类内。已用 `grep -n "^internal class ShotActionButton"` 确认位于 6404 行（文件尾部），并解包 APK 在 `classes3.dex` 中确认 `ShotActionButton` 符号存在。
+
+教训：往大文件里插入新顶层类时，锚点要选在明确的顶层边界（文件末尾追加，或匹配完整的类声明行），不要用「方法尾部 + 大括号」这种容易吞掉结构符号的片段。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,381,464 字节，SHA-256 `aece9834e538cebdceadf68c74b75ccd5d967a7167e09c23c728244afc5e7797`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。未提交、未推送。
+
+### 按钮仍不显示：Kotlin 隐式接收者陷阱（同日，第二次修复）
+
+上一轮把类移出方法后按钮仍不可见。复查 `ShotActionButton.init` 发现真正原因：
+
+```kotlin
+addView(spinner, LayoutParams(...).apply { visibility = View.GONE })
+```
+
+`visibility` 不是 `LayoutParams` 的成员，Kotlin 按隐式接收者向外层查找，命中 `ShotActionButton`（FrameLayout 子类）自身的 `visibility`。结果两个按钮在 `init` 里把自己设成了 `GONE`，图标和尺寸都正常，所以从代码层面完全看不出问题，布局也不会报错。
+
+修正：把 `visibility` 移到 `apply` 之外，明确写成 `spinner.visibility = View.GONE`。
+
+教训：`LayoutParams(...).apply { ... }` 里只能写 `LayoutParams` 自己的属性（`width`/`height`/`gravity`/`margin*`）；`visibility`、`alpha` 等 View 属性必须写在接收者外部，否则会静默作用到外层 View。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,381,408 字节，SHA-256 `35e48b9ced17f96f486559ee80c4e5000712188ed0a80f0ff55baeffc46c9bc4`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。未提交、未推送。
+
+### 保存按钮点击无反应：截图数据被提前清空（同日，第三次修复）
+
+用户反馈点「保存到相册」有按压反馈但未进入加载态、无任何后续。
+
+根因：`showScreenshotDialog()` 第一行调用 `dismissScreenshotDialog(restorePlayback = false)` 用于关闭可能残留的旧弹窗，而 `dismissScreenshotDialog()` 内部会执行 `screenshotBitmap = null`。于是弹窗刚显示，截图数据就被清空；点击保存时 `val bitmap = screenshotBitmap ?: return` 立即返回，表现为按钮无反应。
+
+该缺陷是上一轮把「保存读参数」改为「保存读成员变量」时引入的：弹窗创建阶段本身就会调用一次 dismiss，两个副作用叠加。
+
+修正：`dismissScreenshotDialog()` 增加 `keepImage: Boolean = false` 参数，`showScreenshotDialog()` 清理残留弹窗时传 `keepImage = true`，只关窗不清数据；用户主动删除/保存完成时仍走默认值清空。
+
+验证：常驻 `bb547ffd` 会话 `BUILD SUCCESSFUL`。Debug APK 11,381,570 字节，SHA-256 `0f53c4f49de9bf29ac553e3aa3880b01f6f973adf9054dd528bdf352e1b755b0`。手机 Shizuku、平板 `192.168.1.136:33267` 均 `Success`。未提交、未推送。
+
+## 视频截图功能验收通过（2026-12-13）
+
+用户确认：「现在可以了，一切都正常了」。截图功能全链路验收通过。
+
+### 最终实现要点
+
+- **截取范围**：`PixelCopy.request(videoSurfaceView, ...)` 直接抓视频 Surface，尺寸即视频画面本身，不含控制栏与黑边。不能用 `PixelCopy.request(window, ...)`，该方式在本设备抓不到 SurfaceView 内容（画面空白）。
+- **弹幕裁剪**：`drawDanmakuOnto()` 用 `getLocationOnScreen` 求视频矩形相对弹幕层的偏移，`clipRect` 裁掉画面外弹幕，再做等比映射合成。
+- **原始帧 + 按需合成**：`screenshotRawBitmap` 保留无弹幕原始帧，勾选变化时从原始帧重新合成并刷新预览，保证「所见即保存」；偏好只决定下次弹窗的初始勾选。
+- **UI**：截图与下方勾选条同宽拼接，勾选条只圆下边两角（`cornerRadii` 上两角为 0），深色底 + 白色文字 + 白色方框，勾选后粉色填充；两个圆形按钮独立在下方，平板横排、手机横排居中。
+- **保存**：PNG 编码与 MediaStore 写入在 `screenshotIo` 单线程后台执行，按钮显示旋转环（`SpinnerRing`，遵循减弱动画），完成后关窗并提示。
+
+### 本轮踩过的坑（均已修复）
+
+| 现象 | 根因 |
+| --- | --- |
+| 截图后闪退回首页 | 手动 `bitmap.recycle()` 与弹窗退出帧绘制冲突，抛 `Canvas: trying to use a recycled bitmap`。Bitmap 由 GC 管理，不应手动回收。 |
+| 截到控制栏、黑边、画面外弹幕 | 用 `PixelCopy.request(window)` 抓整窗。改为抓视频 Surface + 按视频矩形裁剪弹幕。 |
+| 上下大白边、顶部圆角 | `ImageView` 用 `WRAP_CONTENT` 高度拿到原始像素高；整张卡片套了 `Ds.Radius.card`。改为按宽高比显式计算尺寸，只给勾选条下两角圆角。 |
+| 两个按钮不显示 | `LayoutParams(...).apply { visibility = View.GONE }` 中 `visibility` 不是 LayoutParams 成员，隐式接收者命中按钮自身，导致按钮把自己隐藏。 |
+| 点保存无反应 | `showScreenshotDialog()` 首行调用 `dismissScreenshotDialog()` 清空刚合成的 `screenshotBitmap`，保存时取到 null 直接返回。加 `keepImage` 参数区分「清理残留」与「用户关闭」。 |
+| 保存有延迟 | PNG 编码在主线程同步执行。移到后台线程 + 旋转环反馈。 |
+
+### 可复用经验
+
+- `LayoutParams(...).apply { }` 里只能写 LayoutParams 自己的属性（`width`/`height`/`gravity`/`margin*`）；`visibility`、`alpha` 等 View 属性必须写在接收者外部。
+- 新增顶层类后必须 `grep -n "^internal class 类名"` 确认位于类外；Kotlin 允许局部类，编译能过但作用域错误，表现为运行时功能缺失。
+- 弹窗类里「清理残留」和「用户关闭」两个时机常被混用，涉及成员状态清理时要显式区分。

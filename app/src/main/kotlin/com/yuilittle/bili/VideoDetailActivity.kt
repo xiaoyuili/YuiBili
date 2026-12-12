@@ -9,6 +9,7 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContentValues
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
@@ -41,6 +42,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.BatteryManager
 import android.os.Bundle
+import android.os.Environment
 import android.provider.MediaStore
 import android.os.Handler
 import android.os.Looper
@@ -51,9 +53,11 @@ import android.view.GestureDetector
 import android.view.ScaleGestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
+import android.view.SurfaceView
 import android.util.TypedValue
 import android.view.ViewConfiguration
 import android.view.Window
@@ -132,6 +136,10 @@ class VideoDetailActivity : Activity() {
     private lateinit var infoState: TextView
     private lateinit var gestureDetector: GestureDetector
     private val handler = Handler(Looper.getMainLooper())
+    /** 截图写入相册专用后台线程：PNG 压缩 1080p 帧较慢，不能占主线程。 */
+    private val screenshotIo = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "YuiBiliScreenshotIo").apply { isDaemon = true }
+    }
     private val reducedMotion by lazy(LazyThreadSafetyMode.NONE) { MotionTokens.isReduced(this) }
     private var exoPlayer: ExoPlayer? = null
     private var currentBvid = ""
@@ -157,6 +165,15 @@ class VideoDetailActivity : Activity() {
 
     // ── 全屏合集抽屉（仅全屏且有合集时显示入口箭头） ──
     private var seasonEntryBtn: View? = null
+    /** 全屏左侧相机按钮：截取当前画面。 */
+    private var screenshotBtn: View? = null
+    private var screenshotDialog: Dialog? = null
+    /** 原始视频帧（不含弹幕），用于按勾选状态重新合成。 */
+    private var screenshotRawBitmap: Bitmap? = null
+    private var screenshotBitmap: Bitmap? = null
+    private var screenshotPreview: ImageView? = null
+    private var screenshotToggle: ScreenshotDanmakuToggle? = null
+    private var screenshotSeekWasPlaying = false
     private var seasonDrawerOverlay: FrameLayout? = null
     private var seasonDrawerPanel: LinearLayout? = null
     private var seasonDrawerList: ListView? = null
@@ -710,8 +727,7 @@ class VideoDetailActivity : Activity() {
             maxLines = 1
             includeFontPadding = false
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = Ds.pill(this@VideoDetailActivity, 0x33000000, 0x2EFFFFFF)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             isClickable = true
             Ds.bindPressFeedback(this, 0.90f)
             setOnClickListener { showSpeedMenu() }
@@ -730,8 +746,7 @@ class VideoDetailActivity : Activity() {
             maxLines = 1
             includeFontPadding = false
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = Ds.pill(this@VideoDetailActivity, 0x33000000, 0x2EFFFFFF)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             isClickable = true
             Ds.bindPressFeedback(this, 0.90f)
             setOnClickListener { showQualityMenu(this) }
@@ -876,11 +891,19 @@ class VideoDetailActivity : Activity() {
         controlOverlay.addView(bottomBar, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
-        // 右侧合集入口箭头：只在全屏且有合集时显示，随控制层同显同隐
+        // 右侧合集入口：只在全屏且有合集时显示，随控制层同显同隐
         seasonEntryBtn = buildSeasonEntryButton().also { btn ->
             controlOverlay.addView(btn, FrameLayout.LayoutParams(
-                dp(34), dp(52), Gravity.END or Gravity.CENTER_VERTICAL).apply {
-                rightMargin = dp(10)
+                dp(38), dp(38), Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                rightMargin = dp(14)
+            })
+        }
+
+        // 左侧相机按钮：与右侧合集入口镜像对称，同样随控制层显隐
+        screenshotBtn = buildScreenshotButton().also { btn ->
+            controlOverlay.addView(btn, FrameLayout.LayoutParams(
+                dp(38), dp(38), Gravity.START or Gravity.CENTER_VERTICAL).apply {
+                leftMargin = dp(14)
             })
         }
 
@@ -937,19 +960,19 @@ class VideoDetailActivity : Activity() {
             }
         }
         speedBtn.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, dp(if (compact) 26 else 30)).apply {
-            gravity = Gravity.CENTER; rightMargin = dp(if (compact) 6 else 8)
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(if (compact) 28 else 32)).apply {
+            gravity = Gravity.CENTER; rightMargin = dp(if (compact) 12 else 16)
         }
-        speedBtn.minWidth = dp(if (compact) 40 else 48)
-        speedBtn.setPadding(dp(if (compact) 8 else 11), 0, dp(if (compact) 8 else 11), 0)
-        speedBtn.textSize = if (compact) 11f else 12f
+        speedBtn.minWidth = 0
+        speedBtn.setPadding(dp(if (compact) 4 else 6), 0, dp(if (compact) 4 else 6), 0)
+        speedBtn.textSize = if (compact) 11.5f else 13f
         qualityBtn.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, dp(if (compact) 26 else 30)).apply {
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(if (compact) 28 else 32)).apply {
             gravity = Gravity.CENTER; rightMargin = dp(if (compact) 6 else 8)
         }
-        qualityBtn.minWidth = dp(if (compact) 46 else 56)
-        qualityBtn.setPadding(dp(if (compact) 10 else 13), 0, dp(if (compact) 10 else 13), 0)
-        qualityBtn.textSize = if (compact) 11f else 12f
+        qualityBtn.minWidth = 0
+        qualityBtn.setPadding(dp(if (compact) 4 else 6), 0, dp(if (compact) 4 else 6), 0)
+        qualityBtn.textSize = if (compact) 11.5f else 13f
         fsBtn.layoutParams = LinearLayout.LayoutParams(
             dp(if (compact) 30 else 36), dp(if (compact) 30 else 36)).apply { gravity = Gravity.CENTER }
         if (::progressRow.isInitialized) {
@@ -1111,39 +1134,385 @@ class VideoDetailActivity : Activity() {
         val localTaskId: Long = 0L
     )
 
+    /**
+     * 全屏右侧合集入口：纯图标，无底板，与右上角后台播放图标同一套视觉。
+     * 图形为「播放三角 + 列表线」，提示这是可播放的选集清单。
+     */
     private fun buildSeasonEntryButton(): View = object : View(this) {
+        private val density = resources.displayMetrics.density
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = 1.85f * density
+            color = Color.WHITE
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+        private val triangle = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val gap = 4.6f * density
+            val left = cx - 6.5f * density
+            val right = cx + 6.5f * density
+            // 首行左侧实心播放三角，右侧补一条短线构成完整的播放列表语义
+            triangle.rewind()
+            triangle.moveTo(left, cy - gap - 2.6f * density)
+            triangle.lineTo(left + 4.4f * density, cy - gap)
+            triangle.lineTo(left, cy - gap + 2.6f * density)
+            triangle.close()
+            canvas.drawPath(triangle, fillPaint)
+            canvas.drawLine(left + 6.2f * density, cy - gap, right, cy - gap, strokePaint)
+            canvas.drawLine(left, cy, right, cy, strokePaint)
+            canvas.drawLine(left, cy + gap, right - 4f * density, cy + gap, strokePaint)
+        }
+    }.apply {
+        isClickable = true
+        contentDescription = "合集列表"
+        visibility = View.GONE
+        Ds.bindPressFeedback(this, 0.88f)
+        setOnClickListener { openSeasonDrawer() }
+    }
+
+    // ─────────────────────────────────────────────────
+    //  Fullscreen screenshot
+    // ─────────────────────────────────────────────────
+
+    /** 全屏左侧相机按钮：纯图标无底板，与右侧合集入口镜像对称。 */
+    private fun buildScreenshotButton(): View = object : View(this) {
         private val density = resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
-            strokeWidth = 1.8f * density
-            color = 0xE6FFFFFF.toInt()
+            strokeWidth = 1.85f * density
+            color = Color.WHITE
         }
-        private val path = Path()
+        private val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+        private val body = RectF()
+        private val bump = RectF()
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            // 左指折线箭头：表达从右侧滑出抽屉
-            path.rewind()
-            path.moveTo(w * 0.36f, h * 0.36f)
-            path.lineTo(w * 0.18f, h * 0.50f)
-            path.lineTo(w * 0.36f, h * 0.64f)
-            canvas.drawPath(path, paint)
-            // 右侧三条等距列表线
-            canvas.drawLine(w * 0.50f, h * 0.36f, w * 0.84f, h * 0.36f, paint)
-            canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.84f, h * 0.50f, paint)
-            canvas.drawLine(w * 0.50f, h * 0.64f, w * 0.74f, h * 0.64f, paint)
+            val cx = width / 2f
+            val cy = height / 2f
+            val d = density
+            // 机身：圆角矩形
+            body.set(cx - 7.5f * d, cy - 4.6f * d, cx + 7.5f * d, cy + 5.6f * d)
+            canvas.drawRoundRect(body, 2.4f * d, 2.4f * d, paint)
+            // 顶部取景器凸起
+            bump.set(cx - 3.4f * d, cy - 7.0f * d, cx + 0.6f * d, cy - 4.2f * d)
+            canvas.drawRoundRect(bump, 1.2f * d, 1.2f * d, paint)
+            // 镜头
+            canvas.drawCircle(cx, cy + 0.5f * d, 3.0f * d, paint)
+            // 镜头内高光点
+            canvas.drawCircle(cx + 1.0f * d, cy - 0.5f * d, 1.0f * d, lensPaint)
         }
     }.apply {
-        background = Ds.card(this@VideoDetailActivity, 0x7314161B, 0x38FFFFFF, Ds.Radius.round)
         isClickable = true
-        contentDescription = "合集列表"
+        contentDescription = "截图"
         visibility = View.GONE
-        Ds.bindPressFeedback(this, 0.90f)
-        setOnClickListener { openSeasonDrawer() }
+        Ds.bindPressFeedback(this, 0.88f)
+        setOnClickListener { captureScreenshot() }
+    }
+
+    /**
+     * 只截视频画面本身：先用 PixelCopy 抓视频 Surface（不含控制层、黑边），
+     * 再把视频画面矩形内的弹幕合成上去；不保留弹幕时跳过合成。
+     * 不能用 PixelCopy.request(window, ...)：该方式在本设备上抓不到 SurfaceView 内容（画面空白）。
+     */
+    private fun captureScreenshot() {
+        if (!isFullscreen || screenshotDialog != null) return
+        ScreenshotSettingsStore.init(this)
+        val videoView = playerView.videoSurfaceView as? SurfaceView
+        if (videoView == null || videoView.width <= 0 || videoView.height <= 0) {
+            Toast.makeText(this, "截图失败，请重试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        controlsHideRunnable?.let { handler.removeCallbacks(it) }
+        val bitmap = Bitmap.createBitmap(videoView.width, videoView.height, Bitmap.Config.ARGB_8888)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            Toast.makeText(this, "当前系统版本不支持视频截图", Toast.LENGTH_SHORT).show()
+            return
+        }
+        PixelCopy.request(videoView, bitmap, { result ->
+            if (result != PixelCopy.SUCCESS) {
+                Toast.makeText(this, "截图失败，请重试", Toast.LENGTH_SHORT).show()
+                return@request
+            }
+            onScreenshotCaptured(bitmap)
+        }, handler)
+    }
+
+    /**
+     * 按当前勾选状态把弹幕合成到原始帧上。
+     * 原始帧单独保留，因此切换勾选时预览与保存结果始终一致，不受上一次偏好影响。
+     */
+    private fun composeScreenshot(raw: Bitmap, keepDanmaku: Boolean): Bitmap {
+        val out = raw.copy(Bitmap.Config.ARGB_8888, true) ?: return raw
+        if (keepDanmaku) drawDanmakuOnto(out, playerView.videoSurfaceView as? SurfaceView)
+        return out
+    }
+
+    /** 勾选变化时立即重新合成预览，保证所见即所得。 */
+    private fun applyScreenshotDanmaku(keepDanmaku: Boolean) {
+        val raw = screenshotRawBitmap ?: return
+        val composed = composeScreenshot(raw, keepDanmaku)
+        screenshotBitmap = composed
+        screenshotPreview?.setImageBitmap(composed)
+    }
+
+    /**
+     * 把弹幕层中落在视频画面内的部分合成到截图上。
+     * 弹幕层铺满整个播放器（含黑边区域），因此按视频画面在弹幕层中的实际矩形裁掉外面的弹幕。
+     */
+    private fun drawDanmakuOnto(bitmap: Bitmap, videoView: SurfaceView?) {
+        if (videoView == null) return
+        val danmaku = danmakuView
+        if (danmaku.visibility != View.VISIBLE || danmaku.width <= 0 || danmaku.height <= 0) return
+        val videoLoc = IntArray(2)
+        val danmakuLoc = IntArray(2)
+        videoView.getLocationOnScreen(videoLoc)
+        danmaku.getLocationOnScreen(danmakuLoc)
+        val offsetX = (videoLoc[0] - danmakuLoc[0]).toFloat()
+        val offsetY = (videoLoc[1] - danmakuLoc[1]).toFloat()
+        // 视频画面可能被拉伸到 Surface 尺寸，弹幕层坐标系需等比映射
+        val scaleX = bitmap.width / videoView.width.toFloat()
+        val scaleY = bitmap.height / videoView.height.toFloat()
+        val canvas = Canvas(bitmap)
+        canvas.save()
+        canvas.scale(scaleX, scaleY)
+        canvas.translate(-offsetX, -offsetY)
+        canvas.clipRect(offsetX, offsetY, offsetX + videoView.width, offsetY + videoView.height)
+        danmaku.draw(canvas)
+        canvas.restore()
+    }
+
+    private fun onScreenshotCaptured(raw: Bitmap) {
+        screenshotSeekWasPlaying = exoPlayer?.isPlaying == true
+        exoPlayer?.pause()
+        screenshotRawBitmap = raw
+        val composed = composeScreenshot(raw, ScreenshotSettingsStore.keepDanmaku())
+        screenshotBitmap = composed
+        showScreenshotDialog(composed)
+    }
+
+    private fun showScreenshotDialog(bitmap: Bitmap) {
+        // 只关闭可能残留的旧弹窗，不能清空刚合成的截图数据
+        dismissScreenshotDialog(restorePlayback = false, keepImage = true)
+        val c = Ds.colors
+        val dialog = Dialog(this).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setCanceledOnTouchOutside(true)
+            setOnDismissListener {
+                screenshotDialog = null
+                screenshotToggle = null
+                screenshotPreview = null
+                screenshotRawBitmap = null
+                screenshotBitmap = null
+                resumeAfterScreenshot()
+            }
+        }
+        val tablet = LayoutMode.isTablet
+        // 按位图真实宽高比计算预览尺寸，避免 WRAP_CONTENT 拿到原始像素高（1080px）而撑出白边
+        val dialogW = LayoutMode.dialogWidthPx(
+            this, maxTabletDp = if (tablet) 620 else 420, phoneMarginDp = 40
+        )
+        val ratio = bitmap.height.toFloat() / bitmap.width.toFloat()
+        val maxPreviewH = (resources.displayMetrics.heightPixels *
+            (if (tablet) 0.60f else 0.52f)).toInt()
+        val previewH = minOf((dialogW * ratio).toInt(), maxPreviewH).coerceAtLeast(dp(120))
+        val previewW = minOf(dialogW, (previewH / ratio).toInt())
+
+        // 外层透明容器：截图与勾选条为一个整体，操作按钮独立在下方
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        // 截图本身不圆角、不设底色，只保留视频帧内容
+        val preview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(bitmap)
+        }
+        screenshotPreview = preview
+
+        val toggle = ScreenshotDanmakuToggle(this, ScreenshotSettingsStore.keepDanmaku()) { keep ->
+            ScreenshotSettingsStore.setKeepDanmaku(this, keep)
+            applyScreenshotDanmaku(keep)
+        }
+        screenshotToggle = toggle
+        // 勾选条只圆下边两角，与截图同宽拼接，上边不圆角；深色底配白色文字
+        val stripRadius = Ds.dp(this, Ds.Radius.card)
+        toggle.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(0xF214161B.toInt())
+            cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, stripRadius, stripRadius, stripRadius, stripRadius)
+        }
+
+        // 截图 + 紧贴下方的勾选条：两者同宽，拼成一个整体
+        val shotColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        shotColumn.addView(preview, LinearLayout.LayoutParams(previewW, previewH))
+        shotColumn.addView(toggle, LinearLayout.LayoutParams(
+            previewW, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(shotColumn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        val saveBtn = ShotActionButton(this, "保存到相册", SaveImageIcon(this)).apply {
+            setAction { saveScreenshotToGallery(this) }
+        }
+        val deleteBtn = ShotActionButton(this, "删除截图", TrashIcon(this)).apply {
+            setAction { dismissScreenshotDialog(restorePlayback = true) }
+        }
+
+        if (tablet) {
+            // 平板：按钮独立在截图下方横排（左保存、右删除）
+            val actionRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            actionRow.addView(saveBtn, LinearLayout.LayoutParams(dp(46), dp(46)))
+            actionRow.addView(deleteBtn, LinearLayout.LayoutParams(dp(46), dp(46)).apply {
+                leftMargin = dp(32)
+            })
+            root.addView(actionRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(16)
+            })
+        } else {
+            // 手机：按钮独立在截图下方横排，与截图保持间隔
+            val actionRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            actionRow.addView(saveBtn, LinearLayout.LayoutParams(dp(42), dp(42)))
+            actionRow.addView(deleteBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                leftMargin = dp(24)
+            })
+            root.addView(actionRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(14)
+            })
+        }
+
+        dialog.setContentView(root)
+        LayoutMode.applyDialogWidth(
+            dialog, this,
+            maxTabletDp = if (tablet) 620 else 420,
+            phoneMarginDp = 40
+        )
+        dialog.show()
+        screenshotDialog = dialog
+        if (!MotionTokens.isReduced(this)) {
+            root.alpha = 0f
+            root.animate().alpha(1f).setDuration(MotionTokens.panelMs)
+                .setInterpolator(MotionTokens.easeOut).start()
+        }
+    }
+
+    private fun dismissScreenshotDialog(restorePlayback: Boolean, keepImage: Boolean = false) {
+        val dialog = screenshotDialog
+        screenshotDialog = null
+        if (dialog != null && dialog.isShowing) {
+            dialog.setOnDismissListener(null)
+            dialog.dismiss()
+        }
+        screenshotToggle = null
+        screenshotPreview = null
+        if (!keepImage) {
+            screenshotRawBitmap = null
+            screenshotBitmap = null
+        }
+        if (restorePlayback) resumeAfterScreenshot()
+    }
+
+    private fun resumeAfterScreenshot() {
+        val p = exoPlayer ?: return
+        if (screenshotSeekWasPlaying && activityResumed && userWantsPlayback && !endedState) {
+            p.play()
+            scheduleAutoHide()
+        }
+        screenshotSeekWasPlaying = false
+    }
+
+    private fun saveScreenshotToGallery(saveBtn: ShotActionButton) {
+        val bitmap = screenshotBitmap ?: return
+        // Android 10 以下写公共目录需要存储权限，权限请求只能在主线程发起
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 0x51A2
+            )
+            Toast.makeText(this, "请允许存储权限后再次保存", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val name = "YuiBili截图_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.png"
+        // PNG 编码 1080p 帧较慢，按钮转为旋转环，后台写完再关闭弹窗
+        saveBtn.setLoading(true)
+        screenshotIo.execute {
+            val ok = try {
+                writeScreenshot(bitmap, name)
+                true
+            } catch (_: Exception) {
+                false
+            }
+            handler.post {
+                if (ok) {
+                    Toast.makeText(this, "已保存到相册（Pictures/YuiBili）", Toast.LENGTH_SHORT).show()
+                    dismissScreenshotDialog(restorePlayback = true)
+                } else {
+                    saveBtn.setLoading(false)
+                    Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    /** 在后台线程把截图写入相册，Android 10+ 走 MediaStore，旧系统走文件 + 媒体扫描。 */
+    private fun writeScreenshot(bitmap: Bitmap, name: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/YuiBili")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("insert failed")
+            try {
+                contentResolver.openOutputStream(uri)?.use {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                } ?: throw IllegalStateException("open failed")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+        } else {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "YuiBili"
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, name)
+            file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, android.net.Uri.fromFile(file)))
+        }
     }
 
     private fun buildSeasonDrawerOverlay(): View {
@@ -1386,6 +1755,8 @@ class VideoDetailActivity : Activity() {
         val btn = seasonEntryBtn ?: return
         val show = isFullscreen && hasFullscreenSeason()
         btn.visibility = if (show) View.VISIBLE else View.GONE
+        // 相机按钮与合集入口同属全屏专属控件，仅全屏显示
+        screenshotBtn?.visibility = if (isFullscreen) View.VISIBLE else View.GONE
         if (!show && seasonDrawerOpen) closeSeasonDrawer()
         updateNextEpisodeVisibility()
     }
@@ -6027,4 +6398,102 @@ internal fun DownloadManager.LocalPlayMode.seasonLabel(): String = when (this) {
     DownloadManager.LocalPlayMode.SINGLE_LOOP -> "单集循环"
     DownloadManager.LocalPlayMode.SHUFFLE -> "随机播放"
     else -> "顺序播放"
+}
+
+/**
+ * 圆形半透明操作按钮：默认显示图标，保存中切换为旋转加载环。
+ * 加载态由 [setLoading] 控制，重复点击会被忽略。
+ */
+internal class ShotActionButton(
+    context: Context,
+    desc: String,
+    icon: View
+) : FrameLayout(context) {
+
+    private val density = resources.displayMetrics.density
+    private val iconView = icon
+    private val spinner = SpinnerRing(context)
+    private var loading = false
+
+    private var action: (() -> Unit)? = null
+
+    init {
+        background = Ds.circle(0x66000000, 0x2EFFFFFF, Ds.hairline(context))
+        isClickable = true
+        isFocusable = true
+        contentDescription = desc
+        Ds.bindPressFeedback(this, 0.90f)
+        addView(iconView, LayoutParams((20 * density).toInt(), (20 * density).toInt(), Gravity.CENTER))
+        addView(spinner, LayoutParams((20 * density).toInt(), (20 * density).toInt(), Gravity.CENTER))
+        spinner.visibility = View.GONE
+        setOnClickListener {
+            if (loading) return@setOnClickListener
+            action?.invoke()
+        }
+    }
+
+    fun setAction(block: () -> Unit) {
+        action = block
+    }
+
+    /** 进入加载态：图标换成旋转环，按钮不再响应点击。 */
+    fun setLoading(value: Boolean) {
+        if (loading == value) return
+        loading = value
+        isEnabled = !value
+        iconView.visibility = if (value) View.GONE else View.VISIBLE
+        spinner.visibility = if (value) View.VISIBLE else View.GONE
+        spinner.setSpinning(value)
+    }
+}
+
+/** 旋转加载环：单段弧线匀速旋转，遵循系统减弱动画设置。 */
+private class SpinnerRing(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 1.9f * density
+        color = 0xF2FFFFFF.toInt()
+    }
+    private val arcRect = RectF()
+    private var angle = 0f
+    private var animator: ValueAnimator? = null
+
+    fun setSpinning(spinning: Boolean) {
+        animator?.cancel()
+        animator = null
+        if (!spinning) return
+        if (MotionTokens.isReduced(context)) {
+            // 减弱动画：不旋转，仅静止显示一段弧线作为进度指示
+            angle = 0f
+            invalidate()
+            return
+        }
+        animator = ValueAnimator.ofFloat(0f, 360f).apply {
+            duration = 900L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener {
+                angle = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        animator?.cancel()
+        animator = null
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val r = minOf(width, height) / 2f - 2f * density
+        val cx = width / 2f
+        val cy = height / 2f
+        arcRect.set(cx - r, cy - r, cx + r, cy + r)
+        canvas.drawArc(arcRect, angle, 280f, false, paint)
+    }
 }
