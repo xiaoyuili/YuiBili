@@ -2028,3 +2028,27 @@ addView(spinner, LayoutParams(...).apply { visibility = View.GONE })
 - `LayoutParams(...).apply { }` 里只能写 LayoutParams 自己的属性（`width`/`height`/`gravity`/`margin*`）；`visibility`、`alpha` 等 View 属性必须写在接收者外部。
 - 新增顶层类后必须 `grep -n "^internal class 类名"` 确认位于类外；Kotlin 允许局部类，编译能过但作用域错误，表现为运行时功能缺失。
 - 弹窗类里「清理残留」和「用户关闭」两个时机常被混用，涉及成员状态清理时要显式区分。
+
+## 移除仓库中的签名密钥（2026-12-13）
+
+用户发现 `debug.keystore` 曾被提交到 GitHub，要求删除远端仓库中的密钥，但保留工作区文件用于本地签名。
+
+### 处理过程
+
+1. 备份：`cp debug.keystore /root/keystore-backup/`，校验 SHA-256 一致（`67d1bbde...`）。
+2. 重写历史：`git filter-branch --index-filter 'git rm --cached --ignore-unmatch debug.keystore' --prune-empty --tag-name-filter cat -- --all`，覆盖全部 19 个提交与 `v1.0.0` / `v1.1.0` 两个标签。
+3. 清理残留：删除 `refs/original/*` 与备份分支，`git reflog expire --expire=now --all` + `git gc --prune=now`。
+4. 恢复工作区文件并加入 `.gitignore`（`*.keystore` / `*.jks` / `*.p12`）。
+5. 改造 `app/build.gradle.kts`：密码改为从 `local.properties` 或环境变量读取，不再明文入库。
+6. 强制推送 `main` 与两个标签。
+
+### 结果
+
+- 远端 `main` 与两个标签的历史中已无 `debug.keystore`（`git rev-list origin/main --objects` 验证）。
+- 工作区 `debug.keystore` 保留，SHA-256 未变，签名证书指纹仍为 `d0c06844...`，老用户可覆盖升级。
+- 历史哈希已全部变化，`main` 现为 `c19fe96`；其他设备需要重新 clone。
+
+### 后续注意事项
+
+- **旧密钥已公开过，建议生成新密钥替换**。更换后签名指纹变化，老用户无法覆盖升级，需卸载重装；是否更换由作者决定。
+- 签名密码现从 `local.properties`（`yui.storePassword` / `yui.keyPassword` / `yui.keyAlias`）或环境变量 `YUI_STORE_PASSWORD` / `YUI_KEY_PASSWORD` 读取，未配置时回退 `android`（Android 调试密钥默认值），保证换机器可直接构建 Debug。
