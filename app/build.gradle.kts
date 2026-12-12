@@ -1,7 +1,19 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// 签名密码不写进仓库：从 local.properties（已忽略）或环境变量读取。
+// 未配置时回退到 Android 调试密钥的默认密码，保证换机器能直接构建 Debug。
+val signingProps = Properties()
+val signingPropsFile = rootProject.file("local.properties")
+if (signingPropsFile.exists()) {
+    signingPropsFile.inputStream().use { signingProps.load(it) }
+}
+fun signingSecret(key: String, env: String): String =
+    signingProps.getProperty(key) ?: System.getenv(env) ?: "android"
 
 android {
     namespace = "com.yuilittle.bili"
@@ -25,9 +37,9 @@ android {
         }
         create("release") {
             storeFile = file("../debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            storePassword = signingSecret("yui.storePassword", "YUI_STORE_PASSWORD")
+            keyAlias = signingProps.getProperty("yui.keyAlias") ?: "androiddebugkey"
+            keyPassword = signingSecret("yui.keyPassword", "YUI_KEY_PASSWORD")
         }
     }
 

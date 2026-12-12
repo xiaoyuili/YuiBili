@@ -9,3 +9,8 @@ local.properties
 .idea/
 aapt2-launcher
 .aicode/
+
+# 签名密钥与本地凭据，禁止入库
+*.keystore
+*.jks
+*.p12
