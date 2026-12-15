@@ -65,28 +65,19 @@ internal class TabletSearchPageView(
     data class Snapshot(
         val session: String, val input: String, val keyword: String, val showingResults: Boolean,
         val videos: List<VideoItem>, val pgc: List<PgcMedia>, val page: Int, val ended: Boolean,
-        val sort: Int, val duration: Int, val reload: Boolean, val resumePage: Boolean,
+        val filters: VideoFilters, val tab: Int, val reload: Boolean, val resumePage: Boolean,
         val failed: Boolean, val pendingQuery: Boolean, val pendingPgc: Boolean, val firstVisible: Int, val offset: Int
     )
-
-    private enum class SortMode(val label: String, val orderParam: String) {
-        DEFAULT("综合", ""),
-        PLAY_DESC("最多播放", "click"),
-        LATEST("最新发布", "pubdate")
-    }
-
-    private val durationLabels = listOf("全部时长", "5分钟+", "10分钟+", "30分钟+", "1小时+")
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var input: EditText
     private lateinit var clearBtn: View
-    private lateinit var filterRow: LinearLayout
-    private lateinit var sortViews: List<TextView>
-    private lateinit var durationViews: List<TextView>
+    private lateinit var filterRow: SearchResultTabs
+    private lateinit var resultStage: View
     private lateinit var idleScroll: ScrollView
-    private lateinit var historyContainer: LinearLayout
-    private lateinit var historyFlow: ChipFlowLayout
-    private lateinit var suggestionBox: LinearLayout
+    private lateinit var historySection: SearchHistorySection
+    private lateinit var suggestionBox: ScrollView
+    private lateinit var suggestionRows: LinearLayout
     private lateinit var resultsHost: FrameLayout
     private lateinit var resultsList: ListView
     private lateinit var pgcHeader: LinearLayout
@@ -108,8 +99,6 @@ internal class TabletSearchPageView(
     private var restoring = false
     private var pendingScopedQuery = false
 
-    private var sortMode = SortMode.DEFAULT
-    private var filterDuration = 0
     private var currentKeyword = ""
     private var showingResults = false
     private var searchGen = 0
@@ -128,7 +117,6 @@ internal class TabletSearchPageView(
     init {
         setBackgroundColor(COLOR_BACKGROUND)
         buildUi()
-        refreshHistory()
         restored?.takeIf { it.session == session }?.let { state ->
             restoring = true
             input.setText(state.input)
@@ -137,14 +125,12 @@ internal class TabletSearchPageView(
             showingResults = state.showingResults
             searchPage = state.page
             endReached = state.ended
-            sortMode = SortMode.entries.getOrElse(state.sort) { SortMode.DEFAULT }
-            filterDuration = state.duration.coerceIn(durationLabels.indices)
-            updateFilterUi()
+            if (scope == TabletSearchScope.PUBLIC) filterRow.start(state.keyword, state.filters, state.tab)
             adapter.replace(state.videos)
             bindPgcCards(state.pgc)
             pgcPending = state.pendingPgc
             filterRow.visibility = if (showingResults && scope == TabletSearchScope.PUBLIC) View.VISIBLE else View.GONE
-            resultsHost.visibility = if (showingResults) View.VISIBLE else View.GONE
+            resultStage.visibility = if (showingResults) View.VISIBLE else View.GONE
             idleScroll.visibility = if (showingResults) View.GONE else View.VISIBLE
             resumeFirst = state.reload
             resumeMore = state.resumePage
@@ -165,7 +151,7 @@ internal class TabletSearchPageView(
     }
 
     fun snapshot(): Snapshot = Snapshot(session, input.text.toString(), currentKeyword, showingResults,
-        adapter.snapshot(), pgcItems.toList(), searchPage, endReached, sortMode.ordinal, filterDuration,
+        adapter.snapshot(), pgcItems.toList(), searchPage, endReached, filterRow.filters, filterRow.pager.currentIndex(),
         resumeFirst || searching || pageError && searchPage == 0, resumeMore || loadingMore, pageError, pendingScopedQuery, pgcPending, resultsList.firstVisiblePosition,
         (resultsList.getChildAt(0)?.top ?: resultsList.paddingTop) - resultsList.paddingTop)
 
@@ -338,77 +324,9 @@ internal class TabletSearchPageView(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
 
-        // ── 2. 筛选条（平板直接一排平铺：排序胶囊 | 时长筛选胶囊，无需手机端底部弹层） ──
-        filterRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(10), 0, dp(8))
+        filterRow = SearchResultTabs(activity) {
+            if (currentKeyword.isNotBlank()) runSearch(currentKeyword, keepPgc = false)
         }
-        val sortChips = ArrayList<TextView>()
-        SortMode.entries.forEachIndexed { idx, mode ->
-            val tv = TextView(activity).apply {
-                text = mode.label
-                textSize = 12.5f
-                typeface = Ds.body(true)
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(5), dp(12), dp(5))
-                isClickable = true
-                Ds.bindPressFeedback(this, 0.94f)
-                setOnClickListener {
-                    if (sortMode != mode) {
-                        sortMode = mode
-                        updateFilterUi()
-                        if (currentKeyword.isNotBlank()) runSearch(currentKeyword, keepPgc = true)
-                    }
-                }
-            }
-            sortChips.add(tv)
-            filterRow.addView(tv, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { if (idx > 0) leftMargin = dp(6) })
-        }
-        sortViews = sortChips
-
-        filterRow.addView(View(activity).apply { setBackgroundColor(c.lineSoft) }, LinearLayout.LayoutParams(
-            Ds.hairline(activity), dp(16)
-        ).apply { leftMargin = dp(12); rightMargin = dp(12) })
-
-        val durScroll = HorizontalScrollView(activity).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
-        val durRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val durChips = ArrayList<TextView>()
-        durationLabels.forEachIndexed { idx, label ->
-            val tv = TextView(activity).apply {
-                text = label
-                textSize = 12f
-                typeface = Ds.body(true)
-                gravity = Gravity.CENTER
-                setPadding(dp(11), dp(5), dp(11), dp(5))
-                isClickable = true
-                Ds.bindPressFeedback(this, 0.94f)
-                setOnClickListener {
-                    if (filterDuration != idx) {
-                        filterDuration = idx
-                        updateFilterUi()
-                        if (currentKeyword.isNotBlank()) runSearch(currentKeyword, keepPgc = true)
-                    }
-                }
-            }
-            durChips.add(tv)
-            durRow.addView(tv, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { if (idx > 0) leftMargin = dp(6) })
-        }
-        durationViews = durChips
-        durScroll.addView(durRow)
-        filterRow.addView(durScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        updateFilterUi()
         col.addView(filterRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -424,53 +342,35 @@ internal class TabletSearchPageView(
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(16), 0, dp(32))
         }
-        suggestionBox = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
+        suggestionRows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        suggestionBox = ScrollView(activity).apply {
             visibility = View.GONE
             background = Ds.card(activity, c.surface, c.lineSoft, Ds.Radius.card)
             setPadding(dp(8), dp(6), dp(8), dp(6))
+            addView(suggestionRows, FrameLayout.LayoutParams(-1, -2))
         }
-        idleCol.addView(suggestionBox, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(16) })
 
-        historyContainer = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ds.card(activity, c.surface, c.lineSoft, Ds.Radius.card)
-            setPadding(dp(18), dp(16), dp(18), dp(18))
-        }
-        val histHead = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        histHead.addView(TextView(activity).apply {
-            text = "搜索历史"
-            textSize = 14.5f
-            typeface = Ds.display(bold = true)
-            setTextColor(c.text)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        histHead.addView(TextView(activity).apply {
-            text = "清空"
-            textSize = 12.5f
-            typeface = Ds.body(true)
-            setTextColor(c.muted)
-            setPadding(dp(8), dp(4), dp(4), dp(4))
-            isClickable = true
-            setOnClickListener {
-                SearchHistoryStore.clear(activity)
-                refreshHistory()
+        if (scope == TabletSearchScope.PUBLIC) {
+            historySection = SearchHistorySection(activity) { term ->
+                input.setText(term)
+                input.setSelection(term.length)
+                submitSearch(term)
             }
-        })
-        historyContainer.addView(histHead, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) })
-        historyFlow = ChipFlowLayout(activity)
-        historyContainer.addView(historyFlow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        idleCol.addView(historyContainer, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+            val discovery = SearchDiscoveryView(activity) { word ->
+                input.setText(word)
+                input.setSelection(word.length)
+                submitSearch(word)
+            }
+            if (LayoutMode.isWideScreen(activity)) {
+                val pair = LinearLayout(activity)
+                pair.addView(discovery, LinearLayout.LayoutParams(0, -2, 1f))
+                pair.addView(historySection, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(Ds.Space.lg) })
+                idleCol.addView(pair, LinearLayout.LayoutParams(-1, -2))
+            } else {
+                idleCol.addView(historySection, LinearLayout.LayoutParams(-1, -2))
+                idleCol.addView(discovery, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(Ds.Space.lg) })
+            }
+        }
         scopeHint = TextView(activity).apply {
             text = if (scope == TabletSearchScope.HISTORY) "输入关键词搜索观看历史" else "输入关键词搜索全部收藏"
             textSize = 13f
@@ -563,7 +463,21 @@ internal class TabletSearchPageView(
             bottomMargin = dp(20)
         })
 
-        stage.addView(resultsHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        resultStage = if (scope == TabletSearchScope.PUBLIC) {
+            filterRow.attach(resultsHost)
+            filterRow.pager
+        } else resultsHost
+        resultStage.visibility = GONE
+        stage.addView(resultStage, LayoutParams(-1, -1))
+        stage.addView(suggestionBox, LayoutParams(-1, -2).apply { topMargin = dp(Ds.Space.xs) })
+        field.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val params = suggestionBox.layoutParams as LayoutParams
+            if (params.leftMargin != left || params.width != right - left) {
+                params.leftMargin = left
+                params.width = right - left
+                suggestionBox.layoutParams = params
+            }
+        }
         col.addView(stage, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
@@ -659,62 +573,8 @@ internal class TabletSearchPageView(
         pgcHeader.visibility = View.VISIBLE
     }
 
-    private fun updateFilterUi() {
-        val c = Ds.colors
-        SortMode.entries.forEachIndexed { idx, mode ->
-            val active = mode == sortMode
-            val tv = sortViews[idx]
-            tv.setTextColor(if (active) c.accent else c.muted)
-            tv.background = Ds.pill(
-                activity,
-                fill = if (active) c.accentSoft else c.surface,
-                border = if (active) (c.accent and 0x44FFFFFF) else c.lineSoft,
-                borderPx = Ds.hairline(activity)
-            )
-        }
-        durationLabels.indices.forEach { idx ->
-            val active = idx == filterDuration
-            val tv = durationViews[idx]
-            tv.setTextColor(if (active) c.accent else c.muted)
-            tv.background = Ds.pill(
-                activity,
-                fill = if (active) c.accentSoft else c.surface,
-                border = if (active) (c.accent and 0x44FFFFFF) else c.lineSoft,
-                borderPx = Ds.hairline(activity)
-            )
-        }
-    }
-
     private fun refreshHistory() {
-        if (scope != TabletSearchScope.PUBLIC) { historyContainer.visibility = View.GONE; return }
-        val list = SearchHistoryStore.load(activity)
-        historyFlow.removeAllViews()
-        if (list.isEmpty()) {
-            historyContainer.visibility = View.GONE
-            return
-        }
-        historyContainer.visibility = View.VISIBLE
-        val c = Ds.colors
-        list.forEach { term: String ->
-            val chip = TextView(activity).apply {
-                text = term
-                textSize = 13f
-                typeface = Ds.body()
-                setTextColor(c.text)
-                background = Ds.pill(activity, c.surfaceRaised, c.lineSoft, Ds.hairline(activity))
-                setPadding(dp(14), dp(7), dp(14), dp(7))
-                isClickable = true
-                Ds.bindPressFeedback(this, 0.95f)
-                setOnClickListener {
-                    input.setText(term)
-                    input.setSelection(term.length)
-                    submitSearch(term)
-                }
-            }
-            historyFlow.addView(chip, ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ))
-        }
+        if (scope == TabletSearchScope.PUBLIC) historySection.refresh()
     }
 
     private fun scheduleSuggest(keyword: String) {
@@ -724,7 +584,8 @@ internal class TabletSearchPageView(
             BiliApi.suggest(keyword) { items, _ ->
                 val list = items.orEmpty()
                 if (!active || showingResults || input.text?.toString()?.trim() != keyword) return@suggest
-                suggestionBox.removeAllViews()
+                suggestionBox.scrollTo(0, 0)
+                suggestionRows.removeAllViews()
                 if (list.isEmpty()) {
                     suggestionBox.visibility = View.GONE
                     return@suggest
@@ -732,12 +593,12 @@ internal class TabletSearchPageView(
                 val c = Ds.colors
                 list.take(8).forEachIndexed { idx, term ->
                     if (idx > 0) {
-                        suggestionBox.addView(
+                        suggestionRows.addView(
                             View(activity).apply { setBackgroundColor(c.lineSoft) },
                             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(activity))
                         )
                     }
-                    suggestionBox.addView(TextView(activity).apply {
+                    suggestionRows.addView(TextView(activity).apply {
                         text = term
                         textSize = 14f
                         setTextColor(c.text)
@@ -784,6 +645,7 @@ internal class TabletSearchPageView(
         hideKeyboard()
         if (scope == TabletSearchScope.PUBLIC) {
             SearchHistoryStore.record(activity, kw)
+            historySection.finishManaging()
             refreshHistory()
         }
         runSearch(kw, keepPgc = false)
@@ -805,16 +667,20 @@ internal class TabletSearchPageView(
         suggestionBox.visibility = View.GONE
         idleScroll.visibility = View.GONE
         filterRow.visibility = View.VISIBLE
-        resultsHost.visibility = View.VISIBLE
+        filterRow.start(keyword)
+        resultStage.visibility = View.VISIBLE
         stateView.visibility = View.GONE
         topButton.setShown(false, animate = false)
         topScroller?.cancel()
         adapter.replace(emptyList())
         VideoCardUi.toggleSkeleton(skeletonOverlay, true)
-        if (!keepPgc || pgcPending) requestPgcResults(keyword)
+        val filters = filterRow.filters
+        if (filters != VideoFilters()) {
+            pgcPending = false
+            bindPgcCards(emptyList())
+        } else if (!keepPgc || pgcPending) requestPgcResults(keyword)
 
-        val minDurationSec = minDurationSeconds(filterDuration)
-        BiliApi.search(keyword, page = 1, order = sortMode.orderParam, duration = 0) { list, error ->
+        BiliApi.search(keyword, 1, filters.order, filters.duration) { list, error ->
             if (!accepts(gen, expectedSession, keyword) || !showingResults) return@search
             searching = false
             VideoCardUi.toggleSkeleton(skeletonOverlay, false)
@@ -826,11 +692,10 @@ internal class TabletSearchPageView(
                 return@search
             }
             val safeList = list.orEmpty()
-            val filtered = filterByMinDuration(safeList, minDurationSec)
             searchPage = 1
-            endReached = safeList.size < 15
-            adapter.replace(filtered)
-            if (filtered.isEmpty() && pgcHeader.visibility != View.VISIBLE) {
+            endReached = safeList.isEmpty()
+            adapter.replace(safeList)
+            if (safeList.isEmpty() && pgcHeader.visibility != View.VISIBLE) {
                 stateView.text = "没有找到与「$keyword」相关的内容"
                 stateView.visibility = View.VISIBLE
                 stateView.setOnClickListener(null)
@@ -965,8 +830,8 @@ internal class TabletSearchPageView(
         val nextPage = searchPage + 1
         pagingSpinner.visibility = View.VISIBLE
         pagingSpinner.startSpinning()
-        val minDurationSec = minDurationSeconds(filterDuration)
-        BiliApi.search(currentKeyword, page = nextPage, order = sortMode.orderParam, duration = 0) { list, error ->
+        val filters = filterRow.filters
+        BiliApi.search(currentKeyword, nextPage, filters.order, filters.duration) { list, error ->
             if (!accepts(gen, expectedSession, keyword)) return@search
             loadingMore = false
             pagingSpinner.visibility = View.GONE
@@ -976,9 +841,9 @@ internal class TabletSearchPageView(
                 return@search
             }
             searchPage = nextPage
-            val filtered = filterByMinDuration(safeList, minDurationSec)
-            if (filtered.isNotEmpty()) adapter.append(filtered)
-            if (safeList.size < 15) endReached = true
+            val before = adapter.countVideos()
+            adapter.append(safeList)
+            if (adapter.countVideos() == before) endReached = true
         }
     }
 
@@ -1002,7 +867,8 @@ internal class TabletSearchPageView(
         topButton.setShown(false, animate = false)
         topScroller?.cancel()
         filterRow.visibility = View.GONE
-        resultsHost.visibility = View.GONE
+        if (scope == TabletSearchScope.PUBLIC) filterRow.start("", page = 0)
+        resultStage.visibility = View.GONE
         idleScroll.visibility = View.VISIBLE
         suggestionBox.visibility = View.GONE
         refreshHistory()
@@ -1014,17 +880,6 @@ internal class TabletSearchPageView(
         input.clearFocus()
     }
 
-    private fun minDurationSeconds(index: Int): Int = when (index) {
-        1 -> 5 * 60
-        2 -> 10 * 60
-        3 -> 30 * 60
-        4 -> 60 * 60
-        else -> 0
-    }
-
-    private fun filterByMinDuration(list: List<VideoItem>, minSec: Int): List<VideoItem> =
-        if (minSec <= 0) list else list.filter { it.duration >= minSec }
-
     private inner class GridAdapter : BaseAdapter() {
         private val videos = ArrayList<VideoItem>()
         private val seen = HashSet<String>()
@@ -1033,6 +888,7 @@ internal class TabletSearchPageView(
         private val coverH = VideoCardUi.coverHeight(cardW)
         private val cardH = VideoCardUi.cardHeight(coverH, activity)
 
+        fun countVideos() = videos.size
         fun snapshot(): List<VideoItem> = videos.toList()
         fun itemCount(): Int = videos.size
 
@@ -1105,7 +961,8 @@ internal class TabletSearchPageView(
                 } else {
                     card.visibility = View.VISIBLE
                     card.isClickable = true
-                    VideoCardUi.bind(card, holder, if (scope == TabletSearchScope.HISTORY) video.copy(rcmdReason = "") else video, showPublishDate = true)
+                    VideoCardUi.bind(card, holder, if (scope == TabletSearchScope.HISTORY) video.copy(rcmdReason = "") else video, showPublishDate = true,
+                        showZeroDanmaku = scope == TabletSearchScope.PUBLIC)
                     holder.boundVideo = video
                     if (scope == TabletSearchScope.HISTORY) {
                         holder.duration.text = formatHistoryCoverBadge(video.watchProgressSec, video.duration)

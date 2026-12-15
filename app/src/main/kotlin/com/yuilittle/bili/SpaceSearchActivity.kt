@@ -738,6 +738,7 @@ class SpaceSearchActivity : Activity() {
     private fun updateVideoSortChip() {
         tabStrip.setActionVisible(activeTab == 1)
         tabStrip.setActionLabel(videoOrder.label)
+        tabStrip.setSortOrder(videoOrder)
     }
 
     private fun updatePullIndicator(distance: Float, armed: Boolean) {

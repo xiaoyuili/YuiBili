@@ -3,6 +3,7 @@ package com.yuilittle.bili
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.Context
+import android.os.Build
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -12,6 +13,7 @@ import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -30,6 +32,7 @@ internal object SpaceVideoRowUi {
         val titleText: TextView,
         val metaPrimaryText: TextView,
         val metaSecondaryText: TextView,
+        val danmakuText: TextView,
         var boundKey: String? = null
     )
 
@@ -124,10 +127,11 @@ internal object SpaceVideoRowUi {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        // 播放量：图标 + 数字，不再显示中文「播放」
         metaRow.addView(
             MiniPlayIcon(context),
             LinearLayout.LayoutParams(context.dp(12), context.dp(12)).apply {
-                rightMargin = context.dp(4)
+                rightMargin = context.dp(3)
             }
         )
         val metaPrimaryText = TextView(context).apply {
@@ -141,7 +145,33 @@ internal object SpaceVideoRowUi {
         }
         metaRow.addView(
             metaPrimaryText,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        // 弹幕数：图标 + 数字，无弹幕时显示 0
+        metaRow.addView(
+            MiniDanmakuIcon(context),
+            LinearLayout.LayoutParams(context.dp(12), context.dp(12)).apply {
+                leftMargin = context.dp(10)
+                rightMargin = context.dp(3)
+            }
+        )
+        val danmakuText = TextView(context).apply {
+            textSize = 11.5f
+            typeface = Ds.body()
+            fontFeatureSettings = "tnum"
+            setTextColor(COLOR_MUTED)
+            maxLines = 1
+            includeFontPadding = false
+        }
+        metaRow.addView(
+            danmakuText,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         )
         val metaSecondaryText = TextView(context).apply {
             textSize = 11f
@@ -150,7 +180,7 @@ internal object SpaceVideoRowUi {
             setTextColor(Ds.colors.subtle)
             maxLines = 1
             includeFontPadding = false
-            setPadding(context.dp(6), 0, 0, 0)
+            setPadding(context.dp(10), 0, 0, 0)
         }
         metaRow.addView(
             metaSecondaryText,
@@ -168,7 +198,14 @@ internal object SpaceVideoRowUi {
         )
 
         row.addView(infoCol, LinearLayout.LayoutParams(0, coverH, 1f))
-        row.tag = Holder(cover, durationText, titleText, metaPrimaryText, metaSecondaryText)
+        row.tag = Holder(
+            cover = cover,
+            durationText = durationText,
+            titleText = titleText,
+            metaPrimaryText = metaPrimaryText,
+            metaSecondaryText = metaSecondaryText,
+            danmakuText = danmakuText
+        )
         return row
     }
 
@@ -190,18 +227,20 @@ internal object SpaceVideoRowUi {
                 holder.durationText.visibility = View.GONE
             }
 
-            val parts = ArrayList<String>(2)
-            video.play?.let { parts += "${BiliSpaceApi.formatNullableCount(it)}播放" }
-            video.danmaku?.takeIf { it > 0L }?.let { parts += "${BiliSpaceApi.formatNullableCount(it)}弹幕" }
-            holder.metaPrimaryText.text = if (parts.isNotEmpty()) parts.joinToString(" · ") else "投稿视频"
+            // 播放量与弹幕各自只显示数字（前面已有图标），无弹幕时显示 0
+            holder.metaPrimaryText.text = video.play?.let { BiliSpaceApi.formatNullableCount(it) } ?: "0"
+            holder.danmakuText.text = BiliSpaceApi.formatNullableCount(video.danmaku ?: 0L)
 
             val dateStr = formatPublishTime(video.publishedAt)
             holder.metaSecondaryText.text = dateStr
             holder.metaSecondaryText.visibility = if (dateStr.isNotEmpty()) View.VISIBLE else View.GONE
 
-            row.contentDescription = listOf(video.title, holder.metaPrimaryText.text, dateStr)
-                .filter { it.isNotBlank() }
-                .joinToString("，")
+            row.contentDescription = listOf(
+                video.title,
+                "${holder.metaPrimaryText.text}播放",
+                "${holder.danmakuText.text}弹幕",
+                dateStr
+            ).filter { it.isNotBlank() }.joinToString("，")
             row.animate().cancel()
             row.alpha = 1f
             row.scaleX = 1f
@@ -222,9 +261,22 @@ internal object SpaceVideoRowUi {
     }
 
     fun clearImages(view: View?) {
-        val row = (view as? FrameLayout)?.getChildAt(0) as? LinearLayout ?: view as? LinearLayout ?: return
-        (row.tag as? Holder)?.let { CoverLoader.clear(it.cover) }
+        // 平板两列布局传入的是外层 rowLine（无 Holder tag），Holder 挂在子 cell 上，
+        // 需要递归遍历，否则回收行时封面不会被释放
+        when (view) {
+            null -> return
+            is ViewGroup -> {
+                val holder = view.tag as? Holder
+                if (holder != null) {
+                    CoverLoader.clear(holder.cover)
+                } else {
+                    for (i in 0 until view.childCount) clearImages(view.getChildAt(i))
+                }
+            }
+            else -> return
+        }
     }
+
 
     fun createSkeletonLayout(context: Context, hostOverlay: FrameLayout): View {
         val container = LinearLayout(context).apply {
@@ -333,6 +385,30 @@ internal object SpaceVideoRowUi {
             tri.lineTo(cx - r * 0.55f, cy + r * 0.88f)
             tri.close()
             canvas.drawPath(tri, fillPaint)
+        }
+    }
+
+    /** 弹幕数量图标：圆角气泡 + 内部两条短横线。 */
+    private class MiniDanmakuIcon(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.15f * density
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val rect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            paint.color = Ds.colors.subtle
+            val pad = 0.8f * density
+            rect.set(pad, pad * 1.4f, width - pad, height - pad * 1.4f)
+            canvas.drawRoundRect(rect, 2f * density, 2f * density, paint)
+            val lineY1 = height * 0.38f
+            val lineY2 = height * 0.62f
+            canvas.drawLine(width * 0.24f, lineY1, width * 0.76f, lineY1, paint)
+            canvas.drawLine(width * 0.24f, lineY2, width * 0.58f, lineY2, paint)
         }
     }
 }

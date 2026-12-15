@@ -1,7 +1,10 @@
 package com.yuilittle.bili
 
 import android.app.Activity
-import android.content.Intent
+import android.app.Dialog
+import android.graphics.drawable.ColorDrawable
+import android.view.Window
+import android.widget.PopupWindow
 import android.graphics.Color
 import android.text.TextUtils
 import android.view.Gravity
@@ -28,8 +31,7 @@ import java.util.Locale
  */
 internal class TabletFavoritesPageView(
     private val activity: Activity,
-    restored: Snapshot? = null,
-    private val onSearch: () -> Unit
+    restored: Snapshot? = null
 ) : FrameLayout(activity) {
 
     data class Snapshot(val session: String, val folders: List<FavoriteFolder>, val folderId: Long,
@@ -47,6 +49,21 @@ internal class TabletFavoritesPageView(
     private lateinit var topButton: ScrollToTopButton
     private var topScroller: AbsListSmoothTopScroller? = null
     private lateinit var videoAdapter: FavVideoGridAdapter
+    private val rightHost = FrameLayout(activity)
+    private lateinit var settings: FrameLayout
+    private lateinit var allMark: FrameLayout
+    private lateinit var allLabel: TextView
+    private lateinit var deleteLabel: TextView
+    private lateinit var batchBar: LinearLayout
+    private lateinit var allButton: LinearLayout
+    private lateinit var deleteButton: LinearLayout
+    private var overlay: View? = null
+    private var batch = false
+    private var selectingAll = false
+    private val selected = linkedSetOf<Long>()
+    private var mutating = false
+    private var menu: PopupWindow? = null
+    private var confirmation: Dialog? = null
 
     private val folders = ArrayList<FavoriteFolder>()
     private var selectedFolder: FavoriteFolder? = null
@@ -156,10 +173,14 @@ internal class TabletFavoritesPageView(
         leftHeader.addView(FrameLayout(activity).apply {
             background = Ds.pill(activity, c.surfaceRaised, c.lineSoft, Ds.hairline(activity))
             isClickable = true
-            contentDescription = "搜索收藏"
+            contentDescription = "收藏夹内搜索视频"
             Ds.bindPressFeedback(this, 0.92f)
             addView(Ds.searchIcon(activity, c.muted, 1.7f), FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
-            setOnClickListener { onSearch() }
+            setOnClickListener {
+                val folder = selectedFolder
+                if (folder == null) toast("请先选择收藏夹")
+                else showPanel(FolderSearchPanel(activity, folder, ::closePanel))
+            }
         }, LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(6) })
 
         leftHeader.addView(FrameLayout(activity).apply {
@@ -168,10 +189,7 @@ internal class TabletFavoritesPageView(
             contentDescription = "新建收藏夹"
             Ds.bindPressFeedback(this, 0.92f)
             addView(Ds.plusIcon(activity, c.accent, 1.85f), FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
-            setOnClickListener {
-                activity.startActivity(Intent(activity, CreateFavoriteFolderActivity::class.java))
-                loadedFoldersOnce = false
-            }
+            setOnClickListener { editFolder(null) }
         }, LinearLayout.LayoutParams(dp(32), dp(32)))
 
         leftCol.addView(leftHeader, LinearLayout.LayoutParams(
@@ -240,6 +258,16 @@ internal class TabletFavoritesPageView(
             setOnClickListener { playCurrentFolder() }
         }
         rightHeader.addView(playAllBtn)
+        settings = FrameLayout(activity).apply {
+            visibility = GONE
+            contentDescription = "收藏夹设置"
+            isFocusable = true
+            addView(Ds.settingsIcon(activity), LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            addView(Ds.checkIcon(activity).apply { visibility = GONE }, LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            Ds.bindPressFeedback(this, 0.9f)
+            setOnClickListener { if (batch) setBatch(false) else showMenu() }
+        }
+        rightHeader.addView(settings, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
         rightCol.addView(rightHeader, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -287,11 +315,289 @@ internal class TabletFavoritesPageView(
         })
 
         rightCol.addView(listHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        split.addView(rightCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        batchBar = LinearLayout(activity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
+            setPadding(0, 0, 0, dp(Ds.Space.xs))
+        }
+        allMark = FrameLayout(activity).apply {
+            addView(Ds.checkIcon(activity, c.onAccent), LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        }
+        allLabel = TextView(activity)
+        deleteLabel = TextView(activity)
+        fun control(icon: View, size: Int, label: TextView, click: () -> Unit) = LinearLayout(activity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(6), 0)
+            isFocusable = true
+            addView(icon, LinearLayout.LayoutParams(dp(size), dp(size)))
+            label.textSize = 14f
+            label.typeface = Ds.body(true)
+            addView(label, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+            Ds.bindPressFeedback(this, 0.96f)
+            setOnClickListener { click() }
+        }
+        allButton = control(allMark, 18, allLabel, ::toggleAll)
+        deleteButton = control(DownloadUiShared.trashIcon(activity, c.danger), 22, deleteLabel, ::deleteSelected)
+        deleteLabel.setTextColor(c.danger)
+        batchBar.addView(allButton, LinearLayout.LayoutParams(-2, dp(Ds.Space.huge)))
+        batchBar.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        batchBar.addView(deleteButton, LinearLayout.LayoutParams(-2, dp(Ds.Space.huge)))
+        rightCol.addView(batchBar, LinearLayout.LayoutParams(-1, -2))
+        rightHost.addView(rightCol, LayoutParams(-1, -1))
+        split.addView(rightHost, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         addView(split, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
+    fun handleBack(): Boolean {
+        when {
+            overlay != null -> closePanel()
+            batch -> setBatch(false)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun toast(message: String) = Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+
+    private fun action(title: String, click: () -> Unit) = TextView(activity).apply {
+        text = title
+        textSize = 13f
+        typeface = Ds.body(true)
+        gravity = Gravity.CENTER
+        setTextColor(Ds.colors.text)
+        setPadding(dp(12), 0, dp(12), 0)
+        Ds.bindPressFeedback(this, 0.96f)
+        setOnClickListener { click() }
+    }
+
+    private fun closePanel() {
+        overlay?.let {
+            rightHost.removeView(it)
+            rightHost.getChildAt(0).visibility = VISIBLE
+            overlay = null
+        }
+    }
+
+    private fun showPanel(panel: View) {
+        closePanel()
+        setBatch(false)
+        rightHost.getChildAt(0).visibility = INVISIBLE
+        overlay = panel
+        rightHost.addView(panel, LayoutParams(-1, -1))
+        MotionTokens.enter(panel, MotionTokens.isReduced(activity), MotionTokens.smallMs, dp(5).toFloat())
+    }
+
+    private fun editFolder(folder: FavoriteFolder?) {
+        if (!BiliSessionStore.isLoggedIn()) return toast("请先登录")
+        showPanel(FavoriteEditorPanel(activity, folder, ::closePanel) {
+            closePanel()
+            loadFolders()
+        })
+    }
+
+    private fun showMenu() {
+        val folder = selectedFolder ?: return
+        if (mutating || playAllPreparing) return toast("请等待当前操作完成")
+        val c = Ds.colors
+        val panel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = Ds.card(activity, c.surface, c.line, Ds.Radius.card)
+        }
+        val popup = PopupWindow(panel, dp(164), -2, true).apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            isOutsideTouchable = true
+            elevation = dp(4).toFloat()
+            setOnDismissListener { menu = null }
+        }
+        fun item(text: String, danger: Boolean = false, click: () -> Unit) {
+            val label = action(text) {
+                popup.dismiss()
+                if (folder.id == selectedFolder?.id && session == BiliSessionStore.cookie()) click()
+            }
+            label.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            if (danger) label.setTextColor(c.danger)
+            panel.addView(label, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+        item("编辑收藏夹") { editFolder(folder) }
+        item("批量管理") { setBatch(true) }
+        item("清除失效视频") {
+            confirm(folder, "清除失效视频", "将移除「${folder.name}」中已失效的收藏内容。") { done ->
+                BiliApi.cleanFavoriteResources(folder.id, done)
+            }
+        }
+        item("删除收藏夹", true) {
+            confirm(folder, "删除收藏夹", "将删除「${folder.name}」及其中的全部收藏记录，删除后无法恢复。") { done ->
+                BiliApi.deleteFavoriteFolders(folder.id.toString(), done)
+            }
+        }
+        menu = popup
+        popup.showAsDropDown(settings, 0, dp(4), Gravity.END)
+    }
+
+    private fun confirm(folder: FavoriteFolder, title: String, message: String,
+                        submit: ((Boolean, String?) -> Unit) -> Unit) {
+        if (mutating || confirmation != null) return
+        val c = Ds.colors
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setCanceledOnTouchOutside(true)
+            setOnDismissListener { confirmation = null }
+        }
+        val panel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ds.card(activity, c.surface, c.lineSoft, Ds.Radius.dialog)
+            setPadding(dp(20), dp(20), dp(20), dp(18))
+        }
+        panel.addView(TextView(activity).apply {
+            text = "$title？"
+            textSize = 17f
+            typeface = Ds.display()
+            setTextColor(c.text)
+        })
+        panel.addView(TextView(activity).apply {
+            text = message
+            textSize = 14f
+            setTextColor(c.muted)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val buttons = LinearLayout(activity)
+        buttons.addView(action("取消") { dialog.dismiss() }.apply {
+            background = Ds.pill(activity, c.surfaceRaised)
+        }, LinearLayout.LayoutParams(0, dp(42), 1f))
+        val gen = sessionGen
+        val confirm = action(if (title.startsWith("清除")) "确认清除" else "确认删除") {
+            dialog.dismiss()
+            if (gen != sessionGen || folder.id != selectedFolder?.id || session != BiliSessionStore.cookie() || mutating) return@action
+            mutating = true
+            submit { ok, error ->
+                mutating = false
+                if (!activity.isDestroyed && !activity.isFinishing && session == BiliSessionStore.cookie() && gen == sessionGen) {
+                    if (ok) loadFolders() else toast(error ?: "操作失败，请重试")
+                }
+            }
+        }.apply {
+            background = Ds.pill(activity, c.danger)
+            setTextColor(c.onAccent)
+        }
+        buttons.addView(confirm, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginStart = dp(12) })
+        panel.addView(buttons, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) })
+        confirmation = dialog
+        dialog.setContentView(panel)
+        dialog.show()
+        LayoutMode.applyDialogWidth(dialog, activity, maxTabletDp = 400)
+    }
+
+    private fun setBatch(enabled: Boolean) {
+        if (batch == enabled) return
+        batch = enabled
+        selectingAll = false
+        selected.clear()
+        settings.contentDescription = if (batch) "完成批量管理" else "收藏夹设置"
+        settings.getChildAt(0).visibility = if (batch) GONE else VISIBLE
+        settings.getChildAt(1).visibility = if (batch) VISIBLE else GONE
+        playAllBtn.visibility = if (batch || folderVideos.isEmpty()) GONE else VISIBLE
+        batchBar.visibility = if (batch) VISIBLE else GONE
+        if (batch) MotionTokens.enter(batchBar, MotionTokens.isReduced(activity))
+        updateBatch()
+    }
+
+    private fun toggleAll() {
+        if (mutating) return
+        if (selectingAll || (favEnded && selected.size == folderVideos.size)) {
+            selectingAll = false
+            selected.clear()
+            updateBatch()
+        } else {
+            selectingAll = true
+            completeSelection()
+        }
+    }
+
+    private fun completeSelection() {
+        if (favEnded || favPageError) {
+            selectingAll = false
+            if (!favPageError) folderVideos.forEach { if (it.aid > 0L) selected.add(it.aid) }
+        } else if (!favLoading) loadMoreFolderVideos()
+        updateBatch()
+    }
+
+    private fun updateBatch() {
+        val c = Ds.colors
+        val checked = favEnded && selected.isNotEmpty() && selected.size == folderVideos.size
+        allMark.background = if (checked) Ds.circle(c.accent) else Ds.circle(Color.TRANSPARENT, c.muted, Ds.hairline(activity))
+        allMark.getChildAt(0).visibility = if (checked) VISIBLE else INVISIBLE
+        allLabel.setTextColor(if (checked) c.accent else c.text)
+        allLabel.text = when {
+            selectingAll -> "取消全选（加载中）"
+            checked -> "取消全选"
+            else -> "全选"
+        }
+        allButton.isEnabled = folderVideos.isNotEmpty() && !favPageError
+        allButton.alpha = if (allButton.isEnabled) 1f else 0.5f
+        deleteLabel.text = if (selected.isEmpty()) "删除" else "删除（${selected.size}）"
+        deleteButton.isEnabled = selected.isNotEmpty() && !selectingAll
+        deleteButton.alpha = if (deleteButton.isEnabled) 1f else 0.42f
+        for (i in 0 until videoListView.childCount) {
+            val row = videoListView.getChildAt(i) as? LinearLayout ?: continue
+            for (j in 0 until row.childCount) {
+                val holder = row.getChildAt(j).tag as? VideoCardUi.Holder ?: continue
+                showCheck(holder, true)
+            }
+        }
+    }
+
+    private fun showCheck(holder: VideoCardUi.Holder, animate: Boolean) {
+        val mark = holder.owner.tag as FrameLayout
+        val checked = holder.boundVideo?.aid in selected
+        val c = Ds.colors
+        mark.background = if (checked) Ds.circle(c.accent) else Ds.circle(c.surface, c.subtle, Ds.hairline(activity))
+        mark.getChildAt(0).visibility = if (checked) VISIBLE else INVISIBLE
+        mark.contentDescription = if (checked) "已选择" else "未选择"
+        val entering = batch && mark.visibility != VISIBLE
+        mark.visibility = if (batch) VISIBLE else GONE
+        if (entering && animate) MotionTokens.enter(mark, MotionTokens.isReduced(activity), MotionTokens.smallMs)
+    }
+
+    private fun deleteSelected() {
+        val folder = selectedFolder ?: return
+        if (selected.isEmpty() || selectingAll) return
+        val chunks = selected.chunked(20)
+        confirm(folder, "删除所选视频", "将从「${folder.name}」中移除选中的 ${selected.size} 个视频。") { done ->
+            val gen = sessionGen
+            fun remove(index: Int) {
+                if (sessionGen != gen || activity.isDestroyed || session != BiliSessionStore.cookie()) {
+                    done(false, null)
+                    return
+                }
+                BiliApi.batchDeleteFavoriteResources(folder.id, chunks[index].joinToString(",") { "$it:2" }) { ok, error ->
+                    when {
+                        ok && index < chunks.lastIndex -> remove(index + 1)
+                        !ok && index > 0 -> {
+                            if (gen == sessionGen && !activity.isDestroyed) toast("已删除部分视频，其余删除失败")
+                            done(true, null)
+                        }
+                        else -> done(ok, error)
+                    }
+                }
+            }
+            remove(0)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        menu?.dismiss()
+        confirmation?.dismiss()
+        super.onDetachedFromWindow()
+    }
+
     private fun loadFolders() {
+        closePanel()
+        setBatch(false)
+        settings.visibility = GONE
+        playAllBtn.visibility = GONE
+        favLoading = false
         session = BiliSessionStore.cookie()
         val expectedSession = session
         folderListContainer.removeAllViews()
@@ -320,6 +626,9 @@ internal class TabletFavoritesPageView(
             folderListContainer.removeAllViews()
             folderRows.clear()
             if (list.isEmpty()) {
+                selectedFolder = null
+                folderVideos.clear()
+                videoAdapter.notifyDataSetChanged()
                 rightTitle.text = "暂无收藏夹"
                 rightMeta.text = ""
                 rightStateView.text = "点击左上角 + 创建收藏夹"
@@ -373,11 +682,19 @@ internal class TabletFavoritesPageView(
             row.background = if (active) Ds.card(activity, c.accentSoft, c.accent and 0x44FFFFFF, Ds.Radius.control, Ds.hairline(activity)) else null
             row.findViewWithTag<TextView>("name")?.setTextColor(if (active) c.accent else c.text)
         }
+        settings.visibility = VISIBLE
         rightTitle.text = folder.name
         rightMeta.text = "${folder.count} 个视频 · ${if (folder.isPublic) "公开" else "私密"}"
     }
 
     private fun selectFolder(folder: FavoriteFolder) {
+        closePanel()
+        setBatch(false)
+        sessionGen++
+        playAllPreparing = false
+        playAllBtn.isEnabled = true
+        playAllBtn.alpha = 1f
+        playAllBtn.text = "播放全部"
         selectedFolder = folder
         bindFolderSelection(folder)
         folderVideos.clear()
@@ -407,6 +724,8 @@ internal class TabletFavoritesPageView(
             if (activity.isDestroyed || gen != sessionGen || selectedFolder?.id != folder.id || expectedSession != BiliSessionStore.cookie()) return@fetchFavoriteVideos
             favLoading = false
             if (error != null) {
+                selectingAll = false
+                if (batch) updateBatch()
                 favPageError = true
                 rightStateView.text = "加载失败：$error\n\n点这里重试"
                 rightStateView.visibility = View.VISIBLE
@@ -425,7 +744,10 @@ internal class TabletFavoritesPageView(
                 playAllBtn.visibility = View.GONE
             } else {
                 rightStateView.visibility = View.GONE
-                playAllBtn.visibility = View.VISIBLE
+                playAllBtn.visibility = if (batch) GONE else VISIBLE
+            }
+            if (batch) {
+                if (selectingAll) completeSelection() else updateBatch()
             }
         }
     }
@@ -457,7 +779,6 @@ internal class TabletFavoritesPageView(
             fun loadNext() {
                 BiliApi.fetchFavoriteVideos(folder.id, page = nextPage, pageSize = 20) { videos, error, ended ->
                     if (expectedGen != sessionGen || activity.isFinishing || activity.isDestroyed) {
-                        playAllPreparing = false
                         return@fetchFavoriteVideos
                     }
                     if (error != null) {
@@ -515,14 +836,25 @@ internal class TabletFavoritesPageView(
                     val card = VideoCardUi.createCard(activity, cardW, coverH, cardH).apply {
                         setOnClickListener {
                             (tag as? VideoCardUi.Holder)?.boundVideo?.let { v ->
-                                VideoDetailActivity.open(activity, v.bvid, v.aid, v.cid)
+                                if (!batch) VideoDetailActivity.open(activity, v.bvid, v.aid, v.cid)
+                                else if (!selectingAll && !mutating && v.aid > 0L) {
+                                    if (!selected.add(v.aid)) selected.remove(v.aid)
+                                    updateBatch()
+                                }
                             }
                         }
                     }
                     row.addView(card, LinearLayout.LayoutParams(cardW, cardH).apply {
                         if (c < cols - 1) rightMargin = dp(VideoCardUi.CARD_SPACING_DP)
                     })
-                    list.add(card.tag as VideoCardUi.Holder)
+                    val holder = card.tag as VideoCardUi.Holder
+                    val mark = FrameLayout(activity).apply {
+                        visibility = GONE
+                        addView(Ds.checkIcon(activity, Ds.colors.onAccent), LayoutParams(dp(13), dp(13), Gravity.CENTER))
+                    }
+                    holder.owner.tag = mark
+                    (holder.owner.parent as LinearLayout).addView(mark, LinearLayout.LayoutParams(dp(18), dp(18)))
+                    list.add(holder)
                 }
                 holders = list
                 row.tag = holders
@@ -545,6 +877,7 @@ internal class TabletFavoritesPageView(
                     card.visibility = View.VISIBLE
                     card.isClickable = true
                     VideoCardUi.bind(card, holder, video, showPublishDate = false)
+                    showCheck(holder, false)
                 }
             }
             return row

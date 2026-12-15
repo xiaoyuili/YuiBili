@@ -91,7 +91,8 @@ data class VideoComment(
     /** Whether this comment author is the video's UP主 (matched by data.upper.mid or reply.reply_control.is_up_flag). */
     val isUp: Boolean = false,
     val mentions: Map<String, Long> = emptyMap(),
-    val requestedAtNanos: Long = 0L
+    val requestedAtNanos: Long = 0L,
+    val verificationType: Int? = null
 )
 
 /** A user-uploaded comment image with its intrinsic width/height in pixels. */
@@ -309,7 +310,7 @@ object BiliApi {
     private const val RECOMMEND_URL = "https://api.bilibili.com/x/web-interface/index/top/feed/rcmd?y_num=$PAGE_SIZE&fresh_type=3&feed_version=V8&ps=$PAGE_SIZE"
     private const val POPULAR_URL = "https://api.bilibili.com/x/web-interface/popular?ps=$PAGE_SIZE"
     private const val DETAIL_URL = "https://api.bilibili.com/x/web-interface/view?bvid="
-    private const val SEARCH_URL = "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword="
+    private const val SEARCH_URL = "https://api.bilibili.com/x/web-interface/search/type"
     private const val SUGGEST_URL = "https://s.search.bilibili.com/main/suggest?term="
     private const val FINGERPRINT_URL = "https://api.bilibili.com/x/frontend/finger/spi"
     private const val MAX_NETWORK_QUEUE = 16
@@ -391,23 +392,67 @@ object BiliApi {
         }
     }
 
-    fun search(keyword: String, page: Int = 1, order: String = "", duration: Int = 0, callback: (List<VideoItem>?, String?) -> Unit) {
+    internal fun fetchSearchDiscovery(callback: (List<String>) -> Unit): Call {
+        val limit = 30
+        val request = BiliHttp.request("https://app.bilibili.com/x/v2/search/recommend?build=8430300&mobi_app=android&platform=android&from=2")
+            .header("Cache-Control", "no-cache")
+            .build()
+        val call = BiliHttp.client.newCall(request)
+        fun deliver(words: List<String>) {
+            mainHandler.post { if (!call.isCanceled()) callback(words) }
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = deliver(emptyList())
+
+            override fun onResponse(call: Call, response: Response) {
+                val words = try {
+                    response.use {
+                        if (!it.isSuccessful || call.isCanceled()) return@use emptyList<String>()
+                        val root = BiliHttp.json(it)
+                        if (root.optInt("code", -1) != 0) return@use emptyList<String>()
+                        val list = root.getJSONObject("data").getJSONArray("list")
+                        val values = LinkedHashSet<String>()
+                        for (index in 0 until list.length()) {
+                            val item = list.optJSONObject(index) ?: continue
+                            if (item.optString("type") != "guess") continue
+                            val word = item.opt("title") as? String ?: continue
+                            if (word.isNotBlank()) values += word.trim()
+                            if (values.size >= limit) break
+                        }
+                        values.toList()
+                    }
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                deliver(words)
+            }
+        })
+        return call
+    }
+
+    fun search(
+        keyword: String, page: Int = 1, order: String = "", duration: Int = 0,
+        callback: (List<VideoItem>?, String?) -> Unit
+    ) {
         cancelSuggestions()
         val encoded = URLEncoder.encode(keyword, "UTF-8")
-        val params = StringBuilder(SEARCH_URL + encoded + "&page=${page.coerceAtLeast(1)}&__refresh__=true")
-        if (order.isNotBlank()) params.append("&order=").append(order)
-        if (duration > 0) params.append("&duration=").append(duration)
+        val params = StringBuilder("$SEARCH_URL?search_type=video&keyword=$encoded&page=${page.coerceAtLeast(1)}&__refresh__=true")
+        when (order) {
+            "click", "pubdate", "dm", "stow", "scores" -> params.append("&order=").append(order)
+        }
+        if (duration in 1..4) params.append("&duration=").append(duration)
         executeSearch(onRejected = { mainHandler.post { callback(null, "操作过快，请稍后再试") } }) {
             var lastError: Exception? = null
             repeat(2) { attempt ->
                 try {
                     val anon = ensureAnonymousSearchCookie()
                     val root = searchJson(params.toString(), anon)
-                    ensureSuccess(root)
-                    val array = root.optJSONObject("data")?.optJSONArray("result") ?: JSONArray()
+                    val array = searchResults(root)
                     val videos = ArrayList<VideoItem>()
                     for (index in 0 until array.length()) {
-                        array.optJSONObject(index)?.let { videos += videoFromJson(it) }
+                        val item = array.optJSONObject(index) ?: continue
+                        if (item.optString("type", "video") != "video" || item.optString("bvid").isBlank()) continue
+                        videos += videoFromJson(item)
                     }
                     mainHandler.post { callback(videos, null) }
                     return@executeSearch
@@ -423,6 +468,44 @@ object BiliApi {
                 }
             }
             mainHandler.post { callback(null, readableError(lastError ?: IllegalStateException("搜索暂不可用"))) }
+        }
+    }
+
+    private fun searchResults(root: JSONObject): JSONArray {
+        ensureSuccess(root)
+        val data = root.optJSONObject("data") ?: throw IOException("搜索响应缺少数据")
+        return when (classifySearchOutcome(data)) {
+            SearchOutcome.GAIA_VERIFICATION -> throw IOException("搜索需要验证，请稍后再试")
+            SearchOutcome.EMPTY -> JSONArray()
+            SearchOutcome.HAS_RESULT -> data.optJSONArray("result") ?: JSONArray()
+        }
+    }
+
+    internal fun searchUsers(keyword: String, page: Int, callback: (List<SearchUser>?, String?) -> Unit) {
+        executeNetwork(onRejected = { mainHandler.post { callback(null, "操作过快，请稍后再试") } }) {
+            try {
+                val encoded = URLEncoder.encode(keyword, "UTF-8")
+                val url = "$SEARCH_URL?search_type=bili_user&keyword=$encoded&page=${page.coerceAtLeast(1)}&__refresh__=true"
+                val array = searchResults(searchJson(url, ensureAnonymousSearchCookie()))
+                val users = ArrayList<SearchUser>()
+                for (index in 0 until array.length()) {
+                    val item = array.optJSONObject(index) ?: continue
+                    val mid = item.optLong("mid")
+                    if (mid <= 0L) continue
+                    users += SearchUser(
+                        mid = mid,
+                        name = cleanHtml(item.optString("uname")),
+                        avatar = normalizeUrl(item.optString("upic")),
+                        sign = cleanHtml(item.optString("usign")),
+                        fans = item.optLong("fans"),
+                        videos = item.optLong("videos"),
+                        verificationType = AvatarVerification.type(item)
+                    )
+                }
+                mainHandler.post { callback(users, null) }
+            } catch (error: Exception) {
+                mainHandler.post { callback(null, readableError(error)) }
+            }
         }
     }
 
@@ -747,8 +830,14 @@ object BiliApi {
                 val cursor = data.optJSONObject("cursor")
                 val pagination = cursor?.optJSONObject("pagination_reply")
                 val rawOffset = (pagination?.opt("next_offset") as? String)?.takeIf { it.isNotBlank() }
-                val isEnd = cursor?.opt("is_end") as? Boolean
-                val decision = decideCommentCursor(CommentPageCursor(rawOffset, isEnd))
+                val isEnd = when (cursor?.opt("is_end")?.toString()) {
+                    "true", "1" -> true
+                    "false", "0" -> false
+                    else -> null
+                }
+                val total = cursor?.optLong("all_count", -1L)?.takeIf { it >= 0L }
+                val firstCount = if (offset == null) seen.size else null
+                val decision = decideCommentCursor(CommentPageCursor(rawOffset, isEnd, firstCount, total))
                 request.ensureActive()
                 if (!BiliSessionStore.isCurrent(session)) throw IOException("账号已切换，请刷新评论")
                 val pageResult = CommentPage(
@@ -911,6 +1000,7 @@ object BiliApi {
             id = reply.optLong("rpid", 0L),
             user = member?.optString("uname").orEmpty().ifBlank { "哔哩哔哩用户" },
             avatar = normalizeUrl(member?.optString("avatar").orEmpty()),
+            verificationType = AvatarVerification.type(member),
             content = if (message.isBlank() && pictures.isEmpty()) "（评论内容暂不可用）" else message,
             likes = reply.optLong("like", 0L),
             publishedAt = reply.optLong("ctime", 0L),
@@ -1421,7 +1511,8 @@ object BiliApi {
         keyword: String = "",
         callback: (List<VideoItem>, String?, Boolean) -> Unit
     ) {
-        if (!BiliSessionStore.isLoggedIn()) {
+        val searchSession = if (keyword.isNotBlank()) BiliSessionStore.snapshot() else null
+        if (!BiliSessionStore.isLoggedIn(searchSession?.cookie ?: BiliSessionStore.cookie())) {
             callback(emptyList(), "请先登录后再查看收藏", true); return
         }
         if (mediaId <= 0L) { callback(emptyList(), "收藏夹不存在", true); return }
@@ -1436,12 +1527,15 @@ object BiliApi {
                     "platform" to "web",
                     "web_location" to "333.788"
                 )
-                val kw = keyword.trim()
-                if (kw.isNotBlank()) params["keyword"] = kw
+                if (searchSession != null) {
+                    params["keyword"] = keyword.trim()
+                    params["type"] = "0"
+                }
                 val signed = BiliWbiSign.signParams(params)
+                if (searchSession != null && !BiliSessionStore.isCurrent(searchSession)) throw IOException("登录状态已变化")
                 val root = getJson(
                     "https://api.bilibili.com/x/v3/fav/resource/list?$signed",
-                    mapOf("Cookie" to BiliPlayUrl.cookieHeader())
+                    mapOf("Cookie" to BiliPlayUrl.cookieHeader(session = searchSession?.cookie ?: BiliSessionStore.cookie()))
                 )
                 ensureSuccess(root)
                 val data = root.optJSONObject("data") ?: JSONObject()
@@ -1824,6 +1918,37 @@ object BiliApi {
      * 0 无关系 / 1 悄悄关注 / 2 关注 / 6 互粉 / 128 拉黑。
      * 1/2/6 都视为「已关注」。
      */
+    internal fun followings(session: BiliSessionStore.SessionSnapshot, uid: Long, page: Int, visits: Boolean,
+                            callback: (List<FollowingUser>, Int, String?) -> Unit): BiliRequest {
+        val request = BiliRequest()
+        fun deliver(users: List<FollowingUser>, total: Int, error: String?) {
+            mainHandler.post { if (request.isActive() && BiliSessionStore.isCurrent(session)) callback(users, total, error) }
+        }
+        executeNetwork(request, onRejected = { deliver(emptyList(), -1, "请稍后重试") }) {
+            try {
+                val order = if (visits) "attention" else ""
+                val url = "https://api.bilibili.com/x/relation/followings?vmid=$uid&pn=$page&ps=50&order=desc&order_type=$order"
+                val call = jsonCall(url, session = session.cookie)
+                if (!request.attach(call)) return@executeNetwork
+                val root = try { call.execute().use(BiliHttp::json) } finally { request.detach(call) }
+                ensureSuccess(root)
+                val data = root.getJSONObject("data")
+                val list = data.optJSONArray("list") ?: JSONArray()
+                val users = ArrayList<FollowingUser>()
+                for (index in 0 until list.length()) {
+                    val item = list.optJSONObject(index) ?: continue
+                    val mid = item.optLong("mid")
+                    if (mid > 0L) users += FollowingUser(mid, item.optString("uname"), normalizeUrl(item.optString("face")),
+                        item.optString("sign").trim(), AvatarVerification.type(item), item.optInt("attribute") == 6)
+                }
+                deliver(users, data.optInt("total", -1), null)
+            } catch (e: Exception) {
+                deliver(emptyList(), -1, readableError(e))
+            }
+        }
+        return request
+    }
+
     fun fetchRelation(mid: Long, callback: (Boolean?, String?) -> Unit) {
         if (mid <= 0L) { callback(null, null); return }
         if (!BiliSessionStore.isLoggedIn()) { callback(false, null); return }
@@ -1847,8 +1972,9 @@ object BiliApi {
 
     /** 关注/取关 UP 主（需登录）。fid=目标用户 mid，act=1 关注 / 2 取关。 */
     fun modifyRelation(fid: Long, follow: Boolean, callback: (Boolean, String?) -> Unit) {
-        if (!BiliSessionStore.isLoggedIn()) { callback(false, "请先登录后再关注"); return }
-        val csrf = csrfToken()
+        val session = BiliSessionStore.snapshot()
+        if (!BiliSessionStore.isLoggedIn(session.cookie)) { callback(false, "请先登录后再关注"); return }
+        val csrf = csrfToken(session.cookie)
         if (csrf.isBlank()) { callback(false, "登录凭证不完整"); return }
         executeNetwork(
             onRejected = { mainHandler.post { callback(false, "操作过快，请稍后再试") } }
@@ -1862,7 +1988,7 @@ object BiliApi {
                         "act" to (if (follow) "1" else "2"),
                         "re_src" to "11",
                         "csrf" to csrf
-                    )
+                    ), session.cookie, session
                 )
                 ensureSuccess(root)
                 mainHandler.post { callback(true, null) }
@@ -2205,8 +2331,9 @@ object BiliApi {
             ownerAvatar = normalizeUrl(ownerObject?.optString("face").orEmpty()),
             replyCount = stat?.optLong("reply", 0L)
                 ?: source.optLong("review", 0L),
-            danmakuCount = stat?.optLong("danmaku", 0L)
-                ?: source.optLong("video_review", 0L),
+            danmakuCount = stat?.optLong("danmaku", 0L)?.takeIf { it > 0L }
+                ?: source.optLong("video_review", 0L).takeIf { it > 0L }
+                ?: source.optLong("danmaku", 0L),
             rcmdReason = rcmdReason,
             likes = stat?.optLong("like", 0L) ?: 0L,
             liked = liked,
@@ -2265,6 +2392,16 @@ object BiliApi {
         return if (message.isBlank()) "网络暂不可用，请稍后再试" else message
     }
 }
+
+internal data class SearchUser(
+    val mid: Long,
+    val name: String,
+    val avatar: String,
+    val sign: String,
+    val fans: Long,
+    val videos: Long,
+    val verificationType: Int?
+)
 
 data class VideoPart(val number: Int, val title: String, val cid: Long, val duration: Int)
 

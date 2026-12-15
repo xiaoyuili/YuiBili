@@ -65,8 +65,8 @@ class ProfileSubActivity : Activity() {
     private var searchBtnRef: View? = null
     private var addBtnRef: View? = null
     private var moreBtnRef: View? = null
-    /** 批量管理模式：列表左侧显示勾选框，底部出现全选/删除条。 */
     private var batchMode = false
+    private var selectingAll = false
     private val selectedBvids = LinkedHashSet<String>()
     private var batchBar: View? = null
     private var batchSelectAllBtn: TextView? = null
@@ -780,6 +780,7 @@ class ProfileSubActivity : Activity() {
         val gen = ++pageSessionGen
         previewQueue.clear()
         inFavoriteFolder = false
+        favRowChecks.clear()
         currentFolder = null
         folderCoverCache.clear()
         coverMetaRequested.clear()
@@ -1261,7 +1262,9 @@ class ProfileSubActivity : Activity() {
     private fun openFavoriteFolder(folder: FavoriteFolder) {
         val gen = ++pageSessionGen
         previewQueue.clear()
-        favListScrollY = scroll.scrollY
+        if (!inFavoriteFolder) favListScrollY = scroll.scrollY
+        favRowChecks.clear()
+        exitBatchMode()
         inFavoriteFolder = true
         currentFolder = folder
         // 进入详情时补一次元数据，确保封面与计数最新
@@ -1283,8 +1286,6 @@ class ProfileSubActivity : Activity() {
         favFooterRow = null
         favSeen.clear()
         favRowAnimIndex = 0
-        favVideos.clear()
-        updatePlayAllVisibility()
         listBox.removeAllViews()
         listBox.addView(loadingHint("正在加载收藏内容…"))
         loadFavoriteFolderPage(expectedGen = gen)
@@ -1306,13 +1307,18 @@ class ProfileSubActivity : Activity() {
             if (firstPage) listBox.removeAllViews()
 
             if (error != null) {
+                if (selectingAll) {
+                    selectingAll = false
+                    updateBatchBar()
+                    Toast.makeText(this, "全选未完成，请重试", Toast.LENGTH_SHORT).show()
+                }
                 if (firstPage) {
                     listBox.addView(
                         emptyActionCard(
                             title = "加载失败",
                             subtitle = error,
                             actionLabel = "重试"
-                        ) { openFavoriteFolder(folder) }
+                        ) { loadFavoriteFolderPage(expectedGen) }
                     )
                 } else {
                     val retry = loadMoreHint("加载失败，点击重试").apply {
@@ -1336,8 +1342,10 @@ class ProfileSubActivity : Activity() {
                 )
             }
 
-            if (firstPage && videos.isEmpty()) {
+            if (firstPage && videos.isEmpty() && ended) {
                 favEnded = true
+                selectingAll = false
+                updateBatchBar()
                 listBox.addView(emptyActionCard("收藏夹为空", "还没有收藏任何视频"))
                 return@fetchFavoriteVideos
             }
@@ -1347,29 +1355,45 @@ class ProfileSubActivity : Activity() {
             videos.forEach { video ->
                 if (!favSeen.add(video.bvid)) return@forEach
                 favVideos.add(video)
+                if (selectingAll) selectedBvids.add(video.bvid)
                 val dateText = formatShortDate(video.publishedAt)
                 val meta = if (dateText.isBlank()) video.owner else "${video.owner} · $dateText"
+                val check = BatchCheckView(this).apply {
+                    visibility = if (batchMode) View.VISIBLE else View.INVISIBLE
+                    isChecked = video.bvid in selectedBvids
+                }
+                favRowChecks[video.bvid] = check
                 lateinit var rowRef: View
                 rowRef = buildVideoCardRow(
                     bvid = video.bvid,
+                    batchCheck = check,
+                    onPlay = {
+                        if (!batchMode) openVideo(video.bvid)
+                        else if (!selectingAll) {
+                            check.isChecked = !check.isChecked
+                            if (check.isChecked) selectedBvids.add(video.bvid) else selectedBvids.remove(video.bvid)
+                            updateBatchBar()
+                        }
+                    },
                     title = video.title,
                     meta = meta,
                     cover = video.cover,
                     durationSec = video.duration,
                     progressSec = null,
                     onLongClick = {
-                        showActionSheet(
+                        if (!batchMode) showActionSheet(
                             title = video.title,
                             actions = listOf(
                                 "立即播放" to { openVideo(video.bvid) },
                                 "从「${folder.name}」移出" to {
-                                    removeFromFavoriteFolder(folder, video, rowRef)
+                                    confirmRemoveFavorite(currentFolder ?: folder, video, rowRef)
                                 }
                             )
                         )
                     }
                 )
-                newlyWrapped.add(wrapFavoriteRow(video, rowRef, folder))
+                Ds.bindPressFeedback(rowRef)
+                newlyWrapped.add(rowRef)
                 added++
             }
             if (LayoutMode.isWideScreen(this)) {
@@ -1395,11 +1419,15 @@ class ProfileSubActivity : Activity() {
                 }
             }
 
-            favEnded = ended || videos.isEmpty()
+            favEnded = ended
             if (!favEnded) favPage++
+            if (favEnded) selectingAll = false
+            updateBatchBar()
             updatePlayAllVisibility()
             if (favEnded && favSeen.isNotEmpty()) {
                 setFavFooter(loadMoreHint("已显示全部收藏"))
+            } else if (selectingAll) {
+                loadFavoriteFolderPage(expectedGen)
             } else if (!favEnded && added == 0) {
                 val moreRow = loadMoreHint("继续加载更多").apply {
                     isClickable = true
@@ -1410,168 +1438,57 @@ class ProfileSubActivity : Activity() {
         }
     }
 
-    /**
-     * 收藏夹视频行包装：批量管理时左侧显示勾选框，点击整行切换选中；
-     * 普通模式直接返回原行。
-     */
-    private fun wrapFavoriteRow(video: VideoItem, row: View, folder: FavoriteFolder): View {
-        if (!batchMode) return row
-        val host = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val check = BatchCheckView(this).apply {
-            isChecked = selectedBvids.contains(video.bvid)
-        }
-        favRowChecks[video.bvid] = check
-        host.addView(check, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
-            rightMargin = dp(4)
-        })
-        host.addView(row, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        // 批量模式下整行点击 = 切换选中，不进入播放
-        row.setOnClickListener {
-            check.isChecked = !check.isChecked
-            if (check.isChecked) selectedBvids.add(video.bvid) else selectedBvids.remove(video.bvid)
-            updateBatchBar()
-        }
-        row.setOnLongClickListener(null)
-        row.isLongClickable = false
-        return host
-    }
-
-    /** 进入批量管理模式：重建当前收藏夹列表。 */
     private fun enterBatchMode() {
-        if (batchMode) return
-        val folder = currentFolder ?: return
+        if (batchMode || currentFolder == null) return
         batchMode = true
-        selectedBvids.clear()
-        favRowChecks.clear()
-        // 批量管理要能全选整个收藏夹，先把未加载的分页拉完
-        if (!favEnded && !favLoading) {
-            listBox.removeAllViews()
-            listBox.addView(loadingHint("正在加载全部收藏内容…"))
-            fetchAllFavoriteVideos(folder) { all ->
-                if (isFinishing || isDestroyed) return@fetchAllFavoriteVideos
-                if (!batchMode) return@fetchAllFavoriteVideos
-                favVideos.clear()
-                favVideos.addAll(all)
-                favSeen.clear()
-                all.forEach { favSeen.add(it.bvid) }
-                rebuildFavoriteFolderList()
-                showBatchBar()
-            }
-            return
-        }
-        rebuildFavoriteFolderList()
+        moreBtnRef?.visibility = View.INVISIBLE
+        updatePlayAllVisibility()
+        updateBatchChecks()
         showBatchBar()
     }
 
-    /** 退出批量管理。 */
     private fun exitBatchMode() {
         if (!batchMode) return
         batchMode = false
+        selectingAll = false
         selectedBvids.clear()
-        favRowChecks.clear()
-        hideBatchBar()
-        rebuildFavoriteFolderList()
-    }
-
-    /** 用已加载的 favVideos 重建列表（不重新请求）。 */
-    private fun rebuildFavoriteFolderList() {
-        val folder = currentFolder ?: return
-        listBox.removeAllViews()
-        if (favVideos.isEmpty()) {
-            listBox.addView(emptyActionCard("收藏夹为空", "还没有收藏任何视频"))
-            return
-        }
-        listBox.addView(TextView(this).apply {
-            // 优先用收藏夹真实总数，避免只显示已加载条数
-            val total = if (folder.count > 0L) folder.count else favVideos.size.toLong()
-            text = "$total 个视频"
-            textSize = 12f
-            typeface = Ds.body(true)
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(2), 0, 0, dp(8))
-        })
-        favRowChecks.clear()
-        favVideos.forEach { video ->
-            val dateText = formatShortDate(video.publishedAt)
-            val meta = if (dateText.isBlank()) video.owner else "${video.owner} · $dateText"
-            lateinit var rowRef: View
-            rowRef = buildVideoCardRow(
-                bvid = video.bvid,
-                title = video.title,
-                meta = meta,
-                cover = video.cover,
-                durationSec = video.duration,
-                progressSec = null,
-                onLongClick = {
-                    showActionSheet(
-                        title = video.title,
-                        actions = listOf(
-                            "立即播放" to { openVideo(video.bvid) },
-                            "从「${folder.name}」移出" to {
-                                removeFromFavoriteFolder(folder, video, rowRef)
-                            }
-                        )
-                    )
-                }
-            )
-            listBox.addView(wrapFavoriteRow(video, rowRef, folder), cardRowLayoutParams())
-        }
+        if (inFavoriteFolder) moreBtnRef?.visibility = View.VISIBLE
         updatePlayAllVisibility()
+        updateBatchChecks()
+        hideBatchBar()
     }
 
-    /** 批量管理用的圆角勾选框，与设计系统统一（替代系统 CheckBox）。 */
-    private class BatchCheckView(context: Context) : View(context) {
-        private val density = resources.displayMetrics.density
-        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.5f * density
+    private fun updateBatchChecks() {
+        val reduced = MotionTokens.isReduced(this)
+        val lift = dp(Ds.Space.sm).toFloat()
+        favRowChecks.values.forEach { check ->
+            check.animate().cancel()
+            check.isChecked = false
+            if (batchMode) {
+                check.visibility = View.VISIBLE
+                MotionTokens.enter(check, reduced, liftPx = lift)
+            } else {
+                MotionTokens.exit(check, reduced, liftPx = lift) {
+                    if (!batchMode) check.visibility = View.INVISIBLE
+                }
+            }
         }
-        private val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.9f * density
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-            color = Color.WHITE
-        }
-        private val rect = RectF()
-        private val path = Path()
+    }
 
-        var isChecked: Boolean = false
+    private class BatchCheckView(context: Context) : FrameLayout(context) {
+        private val tick = Ds.checkIcon(context, Ds.colors.onAccent)
+        var isChecked = false
             set(value) {
                 if (field == value) return
                 field = value
-                animate().cancel()
-                animate().scaleX(1.12f).scaleY(1.12f).setDuration(90L).withEndAction {
-                    animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
-                }.start()
-                invalidate()
+                tick.visibility = if (value) View.VISIBLE else View.INVISIBLE
+                background = if (value) Ds.circle(Ds.colors.accent) else Ds.circle(Ds.colors.surface, Ds.colors.line)
             }
 
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val size = minOf(width, height).toFloat() * 0.62f
-            val left = (width - size) / 2f
-            val top = (height - size) / 2f
-            val radius = size * 0.28f
-            rect.set(left, top, left + size, top + size)
-
-            if (isChecked) {
-                fill.color = Ds.colors.accent
-                canvas.drawRoundRect(rect, radius, radius, fill)
-                // 对勾
-                path.rewind()
-                path.moveTo(left + size * 0.24f, top + size * 0.52f)
-                path.lineTo(left + size * 0.43f, top + size * 0.71f)
-                path.lineTo(left + size * 0.76f, top + size * 0.32f)
-                canvas.drawPath(path, tick)
-            } else {
-                stroke.color = Ds.colors.lineSoft
-                canvas.drawRoundRect(rect, radius, radius, stroke)
-            }
+        init {
+            background = Ds.circle(Ds.colors.surface, Ds.colors.line)
+            tick.visibility = View.INVISIBLE
+            addView(tick, FrameLayout.LayoutParams(dp(Ds.Space.lg), dp(Ds.Space.lg), Gravity.CENTER))
         }
     }
 
@@ -1599,11 +1516,13 @@ class ProfileSubActivity : Activity() {
             isClickable = true
             Ds.bindPressFeedback(this, 0.94f)
             setOnClickListener {
-                val allSelected = favVideos.isNotEmpty() && selectedBvids.size == favVideos.size
+                val select = !selectingAll && !(favEnded && selectedBvids.size == favVideos.size)
+                selectingAll = select && !favEnded
                 selectedBvids.clear()
-                if (!allSelected) favVideos.forEach { selectedBvids.add(it.bvid) }
-                favRowChecks.forEach { (bvid, cb) -> cb.isChecked = selectedBvids.contains(bvid) }
+                if (select) selectedBvids.addAll(favSeen)
+                favRowChecks.values.forEach { it.isChecked = select }
                 updateBatchBar()
+                if (selectingAll && !favLoading) loadFavoriteFolderPage()
             }
         }
         batchSelectAllBtn = selectAll
@@ -1635,9 +1554,7 @@ class ProfileSubActivity : Activity() {
             bottomMargin = dp(Ds.Space.md)
         })
         batchBar = bar
-        bar.translationY = dp(72).toFloat()
-        bar.alpha = 0f
-        bar.animate().translationY(0f).alpha(1f).setDuration(200L).start()
+        MotionTokens.enter(bar, MotionTokens.isReduced(this), liftPx = dp(Ds.Space.lg).toFloat())
         updateBatchBar()
     }
 
@@ -1651,20 +1568,16 @@ class ProfileSubActivity : Activity() {
     private fun updateBatchBar() {
         val selectAll = batchSelectAllBtn ?: return
         val deleteBtn = batchDeleteBtn ?: return
-        val allSelected = favVideos.isNotEmpty() && selectedBvids.size == favVideos.size
-        val nextSelectText = if (allSelected) "取消全选" else "全选"
-        if (selectAll.text.toString() != nextSelectText) {
-            selectAll.animate().cancel()
-            selectAll.animate().alpha(0.35f).setDuration(70L).withEndAction {
-                selectAll.text = nextSelectText
-                selectAll.animate().alpha(1f).setDuration(110L).start()
-            }.start()
-        }
         val count = selectedBvids.size
+        selectAll.isEnabled = !favEnded || favVideos.isNotEmpty()
+        selectAll.text = when {
+            selectingAll -> "取消加载"
+            favEnded && count > 0 && count == favVideos.size -> "取消全选"
+            else -> "全选"
+        }
         deleteBtn.text = if (count > 0) "删除($count)" else "删除"
-        deleteBtn.isEnabled = count > 0
-        deleteBtn.animate().cancel()
-        deleteBtn.animate().alpha(if (count > 0) 1f else 0.45f).setDuration(120L).start()
+        deleteBtn.isEnabled = count > 0 && !selectingAll
+        deleteBtn.alpha = if (deleteBtn.isEnabled) 1f else 0.45f
     }
 
     /** 批量删除：二次确认。 */
@@ -1698,24 +1611,47 @@ class ProfileSubActivity : Activity() {
         }
     }
 
-    private fun removeFromFavoriteFolder(folder: FavoriteFolder, video: VideoItem, rowView: View) {
+    private fun confirmRemoveFavorite(folder: FavoriteFolder, video: VideoItem, row: View) {
         if (video.aid <= 0L) {
             Toast.makeText(this, "无法移出该条目", Toast.LENGTH_SHORT).show()
             return
         }
-        BiliApi.favoriteVideo(video.aid, addIds = "", delIds = folder.id.toString()) { ok, err ->
-            if (isFinishing || isDestroyed) return@favoriteVideo
-            if (!ok) {
-                Toast.makeText(this, err ?: "移出失败", Toast.LENGTH_SHORT).show()
-                return@favoriteVideo
-            }
-            previewCache.remove(folder.id)
-            listBox.removeView(rowView)
-            favSeen.remove(video.bvid)
-            currentFolder = folder.copy(count = (folder.count - 1L).coerceAtLeast(0L))
-            Toast.makeText(this, "已移出收藏夹", Toast.LENGTH_SHORT).show()
-            if (favSeen.isEmpty() && favEnded) {
-                openFavoriteFolder(currentFolder!!)
+        val gen = pageSessionGen
+        showConfirmDialog(
+            title = "移出收藏夹？",
+            message = "将「${video.title}」从「${folder.name}」中移出。",
+            confirmText = "移出"
+        ) {
+            BiliApi.favoriteVideo(video.aid, addIds = "", delIds = folder.id.toString()) { ok, err ->
+                if (isFinishing || isDestroyed || gen != pageSessionGen) return@favoriteVideo
+                if (!ok) {
+                    Toast.makeText(this, err ?: "移出失败", Toast.LENGTH_SHORT).show()
+                    return@favoriteVideo
+                }
+                previewCache.remove(folder.id)
+                Toast.makeText(this, "已移出收藏夹", Toast.LENGTH_SHORT).show()
+                val updated = folder.copy(count = (folder.count - 1L).coerceAtLeast(0L))
+                if (row.parent !== listBox || favLoading) {
+                    openFavoriteFolder(updated)
+                    return@favoriteVideo
+                }
+                currentFolder = updated
+                listBox.removeView(row)
+                favVideos.remove(video)
+                favSeen.remove(video.bvid)
+                favRowChecks.remove(video.bvid)
+                selectedBvids.remove(video.bvid)
+                updateBatchBar()
+                updatePlayAllVisibility()
+                (listBox.getChildAt(0) as? TextView)?.text = "${maxOf(updated.count, favVideos.size.toLong())} 个视频"
+                if (!favEnded) {
+                    // 删除会使下一页首项前移，从受影响的末页继续去重追加。
+                    favPage = favVideos.size / 20 + 1
+                    if (favPage == 1) loadFavoriteFolderPage(gen)
+                } else if (favVideos.isEmpty()) {
+                    removeFavFooter()
+                    listBox.addView(emptyActionCard("收藏夹为空", "还没有收藏任何视频"))
+                }
             }
         }
     }
@@ -2179,7 +2115,7 @@ class ProfileSubActivity : Activity() {
 
     private fun updatePlayAllVisibility() {
         if (!::playAllBtn.isInitialized) return
-        val show = mode == MODE_FAVORITES && inFavoriteFolder && favVideos.isNotEmpty()
+        val show = mode == MODE_FAVORITES && inFavoriteFolder && !batchMode && favVideos.isNotEmpty()
         playAllBtn.visibility = if (show) View.VISIBLE else View.GONE
     }
 
@@ -2312,6 +2248,7 @@ class ProfileSubActivity : Activity() {
         cover: String,
         durationSec: Int,
         progressSec: Long?,
+        batchCheck: View? = null,
         onPlay: () -> Unit = { openVideo(bvid) },
         onLongClick: () -> Unit
     ): View {
@@ -2390,6 +2327,12 @@ class ProfileSubActivity : Activity() {
                     Gravity.BOTTOM
                 )
             )
+        }
+        if (batchCheck != null) {
+            thumbBox.addView(batchCheck, FrameLayout.LayoutParams(dp(Ds.Space.xl), dp(Ds.Space.xl), Gravity.TOP or Gravity.START).apply {
+                topMargin = dp(Ds.Space.xs)
+                marginStart = dp(Ds.Space.xs)
+            })
         }
         card.addView(thumbBox, LinearLayout.LayoutParams(dp(118), dp(68)))
 

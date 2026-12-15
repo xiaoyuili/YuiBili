@@ -546,6 +546,36 @@ internal object Ds {
             }
         }
 
+    fun settingsIcon(context: Context) = object : View(context) {
+        private val outline = Path()
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.75f
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        init {
+            for (i in 0 until 8) {
+                for ((offset, radius) in listOf(-16 to 8f, -10 to 10.3f, 10 to 10.3f, 16 to 8f)) {
+                    val angle = Math.toRadians((i * 45 + offset).toDouble())
+                    val x = 12f + radius * kotlin.math.cos(angle).toFloat()
+                    val y = 12f + radius * kotlin.math.sin(angle).toFloat()
+                    if (i == 0 && offset == -16) outline.moveTo(x, y) else outline.lineTo(x, y)
+                }
+            }
+            outline.close()
+            outline.addCircle(12f, 12f, 3.25f, Path.Direction.CW)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            stroke.color = colors.text
+            canvas.save()
+            canvas.scale(width / 24f, height / 24f)
+            canvas.drawPath(outline, stroke)
+            canvas.restore()
+        }
+    }
+
     /** 统一极简对勾图标。 */
     fun checkIcon(context: Context, color: Int = colors.accent, strokeDp: Float = 2.0f): View =
         object : View(context) {
@@ -584,6 +614,14 @@ internal object Ds {
         color: Int = colors.muted,
         strokeDp: Float = 1.65f
     ): View = PlayModeIconView(context, mode, color, strokeDp)
+
+    /** 空间投稿排序图标：最新发布 / 最多播放 / 最多收藏。 */
+    fun spaceSortIcon(
+        context: Context,
+        order: SpaceVideoOrder,
+        color: Int = colors.muted,
+        strokeDp: Float = 1.7f
+    ): SpaceSortIconView = SpaceSortIconView(context, order, color, strokeDp)
 
     fun applySystemBars(activity: Activity, lightContent: Boolean = false) {
         val window = activity.window

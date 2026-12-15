@@ -186,7 +186,7 @@ class SpaceApiParseTest {
             SpaceDynamicCardUi.buildDynamicImageThumbUrl(external, singleMode = true)
         )
         assertEquals(
-            "https://i0.hdslb.com/bfs/archive/video.jpg@720w_405h_1c.webp?t=1",
+            "https://i0.hdslb.com/bfs/archive/video.jpg@480w_270h_1c.webp?t=1",
             SpaceDynamicCardUi.buildDynamicVideoCoverThumbUrl("https://i0.hdslb.com/bfs/archive/video.jpg@640w.webp?t=1")
         )
         assertEquals(

@@ -51,7 +51,8 @@ object BiliLoginApi {
         val vipType: Int,
         val level: Int,
         val following: Int,
-        val follower: Int
+        val follower: Int,
+        val verificationType: Int? = null
     )
 
     /** Async GET returning the parsed JSON object, or error text. */
@@ -296,6 +297,7 @@ object BiliLoginApi {
                             uid = data.optLong("mid", 0L),
                             uname = data.optString("uname", "未知用户"),
                             face = data.optString("face", ""),
+                            verificationType = AvatarVerification.type(data),
                             coins = data.optDouble("money", 0.0),
                             vipStatus = data.optInt("vipStatus", 0),
                             vipType = data.optInt("vipType", 0),

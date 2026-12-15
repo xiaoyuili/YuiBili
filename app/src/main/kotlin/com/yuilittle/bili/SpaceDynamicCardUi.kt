@@ -54,6 +54,7 @@ internal object SpaceDynamicCardUi {
     fun clearImages(view: View?) {
         if (view == null) return
         if (view is ImageView) {
+            AvatarVerification.bind(view, null, null)
             CoverLoader.clear(view)
             return
         }
@@ -77,7 +78,7 @@ internal object SpaceDynamicCardUi {
             cleanPath.contains("hdslb.net")
         if (!isBiliCdn || !cleanPath.contains("/bfs/")) return raw
         if (cleanPath.endsWith(".gif", ignoreCase = true)) return raw
-        return "$cleanPath@720w_405h_1c.webp$queryPart"
+        return "$cleanPath@480w_270h_1c.webp$queryPart"
     }
 
     /** 构造空间视频卡片 16:10 横排封面缩略图地址，仅在 /bfs/ CDN 上追加后缀且保留 query。 */
@@ -121,6 +122,27 @@ internal object SpaceDynamicCardUi {
         return "$cleanPath$suffix$queryPart"
     }
 
+    fun prefetchCovers(context: Context, page: List<SpaceDynamic>): CoverLoader.PrefetchHandle {
+        val specs = ArrayList<CoverLoader.PrefetchSpec>()
+        for (item in page.take(if (LayoutMode.isWideScreen(context)) 6 else 3)) {
+            when (item.kind) {
+                DynamicKind.VIDEO -> {
+                    val cover = item.video?.cover ?: continue
+                    val pure = item.text.isBlank() && item.title.isNullOrBlank() && item.images.isEmpty()
+                    val url = if (pure) buildDynamicVideoCoverThumbUrl(cover) else buildSpaceVideoCoverThumbUrl(cover)
+                    specs.add(CoverLoader.PrefetchSpec(url, thumbEdge = 480))
+                }
+                DynamicKind.IMAGE -> {
+                    val image = item.images.firstOrNull() ?: continue
+                    val single = item.images.size == 1
+                    specs.add(CoverLoader.PrefetchSpec(buildDynamicImageThumbUrl(image, single), !single, 480))
+                }
+                else -> Unit
+            }
+        }
+        return CoverLoader.prefetchBatch(context, specs)
+    }
+
     fun createCard(
         activity: Activity,
         item: SpaceDynamic,
@@ -146,9 +168,9 @@ internal object SpaceDynamicCardUi {
             )
         }
         val effectiveContentW = if (cardWidthPx > 0) {
-            (cardWidthPx - activity.dp(32)).coerceAtLeast(activity.dp(180))
+            (cardWidthPx - activity.dp(24)).coerceAtLeast(activity.dp(180))
         } else {
-            (activity.resources.displayMetrics.widthPixels - activity.dp(32)).coerceAtLeast(activity.dp(180))
+            (activity.resources.displayMetrics.widthPixels - activity.dp(24)).coerceAtLeast(activity.dp(180))
         }
 
         val isPureVideo = item.kind == DynamicKind.VIDEO && item.text.isBlank() &&
@@ -165,7 +187,7 @@ internal object SpaceDynamicCardUi {
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(activity.dp(16), activity.dp(14), activity.dp(16), activity.dp(13))
+            setPadding(activity.dp(12), activity.dp(11), activity.dp(12), activity.dp(11))
             if (supportsDetail || item.kind == DynamicKind.VIDEO) {
                 isClickable = true
                 setOnClickListener { openDetailAction() }
@@ -186,6 +208,7 @@ internal object SpaceDynamicCardUi {
         if (faceUrl != null) {
             CoverLoader.load(avatar, faceUrl, cropThumb = false, thumbEdge = 128, animate = false)
         }
+        AvatarVerification.bind(avatar, item.authorMid, item.authorVerificationType)
         headerRow.addView(avatar, LinearLayout.LayoutParams(activity.dp(34), activity.dp(34)))
 
         val authorMeta = LinearLayout(activity).apply {
@@ -352,7 +375,18 @@ internal object SpaceDynamicCardUi {
         onOpenDetail: () -> Unit,
         onFeedback: ((String) -> Unit)? = null
     ) {
-        val bodyTv = TextView(activity).apply {
+        var fullText: TextView? = null
+        val bodyTv = object : TextView(activity) {
+            // 后面的“全文”必须参与同一轮测量，瀑布流会缓存离屏卡片的高度。
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                val button = fullText ?: return
+                val lines = layout ?: return
+                val truncated = lines.lineCount > maxCollapsedLines ||
+                    (lines.lineCount == maxCollapsedLines && lines.getEllipsisCount(maxCollapsedLines - 1) > 0)
+                button.visibility = if (truncated) View.VISIBLE else View.GONE
+            }
+        }.apply {
             textSize = textSizeSp
             typeface = Ds.body()
             setTextColor(textColor)
@@ -399,13 +433,7 @@ internal object SpaceDynamicCardUi {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ))
 
-            bodyTv.post {
-                val layout = bodyTv.layout ?: return@post
-                val lineCount = layout.lineCount
-                val truncated = lineCount >= maxCollapsedLines &&
-                    (lineCount > maxCollapsedLines || layout.getEllipsisCount(lineCount - 1) > 0)
-                if (truncated) fullTextBtn.visibility = View.VISIBLE
-            }
+            fullText = fullTextBtn
         }
     }
 
@@ -518,7 +546,7 @@ internal object SpaceDynamicCardUi {
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     setBackgroundColor(COLOR_COVER)
                 }
-                CoverLoader.load(iv, buildDynamicImageThumbUrl(img, singleMode = false), cropThumb = true, animate = false)
+                CoverLoader.load(iv, buildDynamicImageThumbUrl(img, singleMode = false), animate = false)
                 cell.addView(iv, FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
@@ -590,12 +618,7 @@ internal object SpaceDynamicCardUi {
             setBackgroundColor(COLOR_COVER)
         }
         if (!video.cover.isNullOrBlank()) {
-            CoverLoader.load(
-                cover,
-                buildDynamicVideoCoverThumbUrl(video.cover),
-                cropThumb = false,
-                animate = false
-            )
+            CoverLoader.load(cover, buildDynamicVideoCoverThumbUrl(video.cover), cropThumb = false, animate = false)
         }
         coverFrame.addView(cover, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -724,12 +747,7 @@ internal object SpaceDynamicCardUi {
             setBackgroundColor(COLOR_COVER)
         }
         if (!video.cover.isNullOrBlank()) {
-            CoverLoader.load(
-                cover,
-                buildSpaceVideoCoverThumbUrl(video.cover),
-                cropThumb = false,
-                animate = false
-            )
+            CoverLoader.load(cover, buildSpaceVideoCoverThumbUrl(video.cover), cropThumb = false, animate = false)
         }
         coverFrame.addView(cover, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,

@@ -1,13 +1,11 @@
 package com.yuilittle.bili
 
 import android.app.Activity
-import android.graphics.drawable.GradientDrawable
 import android.text.Spannable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -35,7 +33,7 @@ internal class CommentRowView(
         setOnClickListener { openAuthor() }
     }
     private val name = TextView(activity).apply {
-        textSize = if (reply) 13f else 13.5f
+        textSize = if (reply) 13.5f else 14f
         typeface = Ds.body(bold = true)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
@@ -49,23 +47,36 @@ internal class CommentRowView(
         textSize = 11.5f
         fontFeatureSettings = "tnum"
         includeFontPadding = false
-        setTextColor(Ds.colors.subtle)
+        setTextColor(Ds.colors.muted)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
         setPadding(0, activity.dp(3), 0, 0)
     }
-    private val message = CommentTextView(activity, if (reply) 14f else 14.8f, feedback)
+    private val message = CommentTextView(activity, if (reply) 14f else 15f, feedback)
     private val pictures = LinearLayout(activity).apply { orientation = VERTICAL }
     private val likes = CommentSectionUi.CommentLikeButton(activity, emptyComment(), "", 1, feedback)
-    private val replies = CommentSectionUi.ReplyCountBadge(activity, 0) { comment?.let { openReplies?.invoke(it) } }
+    private val replyLabel = TextView(activity).apply {
+        textSize = 12.5f
+        typeface = Ds.body(bold = true)
+        setTextColor(Ds.colors.accent)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val replyLink = LinearLayout(activity).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        addView(replyLabel, LayoutParams(-2, -2))
+        addView(Ds.chevronRightIcon(activity, Ds.colors.accent, 1.6f), LayoutParams(activity.dp(14), activity.dp(14)))
+    }
     private val floor = LinearLayout(activity).apply {
         orientation = VERTICAL
-        background = Ds.card(activity, Ds.colors.surfaceRaised, Ds.colors.lineSoft, Ds.Radius.control, Ds.hairline(activity))
-        setPadding(activity.dp(12), activity.dp(10), activity.dp(12), activity.dp(10))
+        background = Ds.card(activity, Ds.colors.surfaceRaised, radiusDp = Ds.Radius.chip)
+        setPadding(activity.dp(10), activity.dp(8), activity.dp(10), activity.dp(8))
+        minimumHeight = activity.dp(36)
         Ds.bindPressFeedback(this, 0.985f)
         setOnClickListener { comment?.let { openReplies?.invoke(it) } }
     }
     private var pictureModels: List<CommentPicture>? = null
     private var previewModels: List<VideoComment>? = null
-    private var previewCount = -1L
     private var previewOwner = -1L
 
     init {
@@ -76,30 +87,20 @@ internal class CommentRowView(
         avatarFrame.addView(avatar, FrameLayout.LayoutParams(-1, -1))
         addView(avatarFrame, LayoutParams(activity.dp(if (reply) 30 else 36), activity.dp(if (reply) 30 else 36)).apply { topMargin = activity.dp(2) })
         val body = LinearLayout(activity).apply { orientation = VERTICAL; setPadding(activity.dp(12), 0, 0, 0) }
-        val nameLine = LinearLayout(activity).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val nameHolder = object : LinearLayout(activity) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val available = View.MeasureSpec.getSize(widthMeasureSpec)
-                name.maxWidth = (available - activity.dp(88)).coerceAtLeast(1)
-                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-            }
-        }.apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        nameHolder.addView(name, LayoutParams(-2, -2))
-        for (badge in listOf(up, rootBadge)) nameHolder.addView(badge, LayoutParams(-2, -2).apply { leftMargin = activity.dp(6) })
-        nameLine.addView(nameHolder, LayoutParams(0, -2, 1f))
-        nameLine.addView(pinned, LayoutParams(-2, -2).apply { leftMargin = activity.dp(8) })
-        body.addView(nameLine, LayoutParams(-1, -2))
-        body.addView(meta, LayoutParams(-1, -2))
+        val header = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        val identity = LinearLayout(activity).apply { orientation = VERTICAL }
+        val nameLine = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        nameLine.addView(name, LayoutParams(-2, -2, 1f))
+        for (badge in listOf(up, rootBadge, pinned)) {
+            nameLine.addView(badge, LayoutParams(-2, -2).apply { leftMargin = activity.dp(5) })
+        }
+        identity.addView(nameLine, LayoutParams(-2, -2))
+        identity.addView(meta, LayoutParams(-1, -2))
+        header.addView(identity, LayoutParams(0, -2, 1f))
+        header.addView(likes, LayoutParams(-2, activity.dp(40)).apply { leftMargin = activity.dp(6) })
+        body.addView(header, LayoutParams(-1, -2))
         body.addView(message, LayoutParams(-1, -2))
         body.addView(pictures, LayoutParams(-1, -2))
-        val actions = LinearLayout(activity).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, activity.dp(8), 0, 0)
-            addView(likes, LayoutParams(-2, activity.dp(26)))
-            addView(replies, LayoutParams(-2, activity.dp(26)).apply { leftMargin = activity.dp(14) })
-        }
-        body.addView(actions, LayoutParams(-1, -2))
         body.addView(floor, LayoutParams(-1, -2).apply { topMargin = activity.dp(9) })
         addView(body, LayoutParams(0, -2, 1f))
     }
@@ -110,9 +111,11 @@ internal class CommentRowView(
         comment = item
         name.text = item.user
         val byUp = isCommentFromUp(item, owner)
-        name.setTextColor(if (byUp) COLOR_ROSE else if (reply) COLOR_MUTED else COLOR_INK)
+        name.setTextColor(if (byUp) COLOR_ROSE else COLOR_INK)
+        avatarFrame.contentDescription = "查看${item.user}的主页"
         name.isClickable = item.userMid > 0L
         avatarFrame.isClickable = item.userMid > 0L
+        AvatarVerification.bind(avatarFrame, item.userMid, item.verificationType)
         up.visibility = if (byUp) VISIBLE else GONE
         rootBadge.visibility = if (rootTag) VISIBLE else GONE
         pinned.visibility = if (item.isPinned && !reply) VISIBLE else GONE
@@ -132,8 +135,7 @@ internal class CommentRowView(
         pictures.visibility = if (item.pictures.isEmpty()) GONE else VISIBLE
         likes.bind(item, oid, type)
         val hasReplies = !sheet && openReplies != null && (item.replyCount > 0 || item.replies.isNotEmpty())
-        replies.visibility = if (hasReplies) VISIBLE else GONE
-        replies.bindCount(maxOf(item.replyCount, item.replies.size.toLong()))
+        if (hasReplies) replyLabel.text = "查看 ${maxOf(item.replyCount, item.replies.size.toLong())} 条回复"
         floor.visibility = if (hasReplies) VISIBLE else GONE
         val floorParams = floor.layoutParams as LayoutParams
         floorParams.width = if (item.replies.isEmpty()) LayoutParams.WRAP_CONTENT else LayoutParams.MATCH_PARENT
@@ -141,34 +143,23 @@ internal class CommentRowView(
             floor.removeAllViews()
             previewModels = null
         }
-        if (hasReplies && (previewModels != item.replies || previewCount != item.replyCount || previewOwner != owner)) {
+        if (hasReplies && (previewModels != item.replies || previewOwner != owner)) {
             floor.removeAllViews()
             previewModels = item.replies
-            previewCount = item.replyCount
             previewOwner = owner
             item.replies.take(2).forEachIndexed { index, sub ->
                 floor.addView(CommentSectionUi.buildSubCommentItem(activity, sub, owner, resources.displayMetrics.density, feedback), LayoutParams(-1, -2).apply {
                     if (index > 0) topMargin = activity.dp(5)
                 })
             }
-            val more = LinearLayout(activity).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, if (item.replies.isEmpty()) 0 else activity.dp(7), 0, 0)
-                addView(TextView(activity).apply {
-                    text = if (item.replyCount > item.replies.size) "查看全部 ${item.replyCount} 条回复" else "查看全部回复"
-                    textSize = 12f
-                    typeface = Ds.body(bold = true)
-                    includeFontPadding = false
-                    setTextColor(COLOR_ROSE)
-                }, LayoutParams(-2, -2))
-                addView(Ds.chevronRightIcon(activity, COLOR_ROSE, 1.6f), LayoutParams(activity.dp(12), activity.dp(12)).apply { leftMargin = activity.dp(2) })
-            }
-            floor.addView(more, LayoutParams(-2, -2))
+            floor.addView(replyLink, LayoutParams(-2, -2).apply {
+                if (item.replies.isNotEmpty()) topMargin = activity.dp(6)
+            })
         }
     }
 
     fun release() {
+        AvatarVerification.bind(avatarFrame, null, null)
         CoverLoader.clear(avatar)
         clearImages(pictures)
         pictures.removeAllViews()
@@ -200,37 +191,24 @@ internal class CommentTextView(private val activity: Activity, textSp: Float, pr
             override fun newSpannable(source: CharSequence?): Spannable = source as? Spannable ?: super.newSpannable(source)
         })
     }
-    private val fade = View(activity).apply {
-        background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(COLOR_BACKGROUND and 0x00FFFFFF, COLOR_BACKGROUND))
-        isClickable = false
-    }
     private val toggle = TextView(activity).apply {
         textSize = 12.5f
         typeface = Ds.body(bold = true)
         setTextColor(COLOR_ROSE)
-        setPadding(activity.dp(12), activity.dp(6), activity.dp(2), activity.dp(4))
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = activity.dp(34)
+        setPadding(0, 0, activity.dp(12), 0)
         Ds.bindPressFeedback(this, 0.94f)
-    }
-    private val toggleRow = LinearLayout(activity).apply {
-        orientation = HORIZONTAL
-        gravity = Gravity.END
-        setPadding(0, activity.dp(4), 0, 0)
-        addView(toggle, LayoutParams(-2, -2))
     }
     private var expanded = false
     private var collapsible = false
     private var onExpanded: (Boolean) -> Unit = {}
-    private var preDraw: ViewTreeObserver.OnPreDrawListener? = null
-    private var boundWidth = 0
 
     init {
         orientation = VERTICAL
         setPadding(0, activity.dp(6), 0, 0)
-        val host = FrameLayout(activity)
-        host.addView(body, FrameLayout.LayoutParams(-1, -2))
-        host.addView(fade, FrameLayout.LayoutParams(-1, activity.dp(22), Gravity.BOTTOM))
-        addView(host, LayoutParams(-1, -2))
-        addView(toggleRow, LayoutParams(-1, -2))
+        addView(body, LayoutParams(-1, -2))
+        addView(toggle, LayoutParams(-2, -2))
         toggle.setOnClickListener { expanded = !expanded; onExpanded(expanded); applyState() }
         CommentSectionUi.installEmoteTapHandler(activity, body, feedback) {
             if (collapsible && !expanded) { expanded = true; onExpanded(true); applyState() }
@@ -243,9 +221,9 @@ internal class CommentTextView(private val activity: Activity, textSp: Float, pr
         onExpanded = changed
         visibility = if (comment.content.isEmpty()) GONE else VISIBLE
         body.text = CommentSectionUi.commentSpannable(activity, comment.content, comment.emotes, jumpLinks = comment.jumpLinks, mentions = comment.mentions)
-        CommentSectionUi.resolveBiliTitles(activity, body, comment.content, comment.emotes, comment.jumpLinks, comment.mentions) { measureFullText() }
+        CommentSectionUi.resolveBiliTitles(activity, body, comment.content, comment.emotes, comment.jumpLinks, comment.mentions) { body.requestLayout() }
         CommentSectionUi.attachEmoteSpans(body)
-        measureFullText()
+        applyState()
     }
 
     fun setExpanded(value: Boolean, changed: (Boolean) -> Unit) {
@@ -253,40 +231,26 @@ internal class CommentTextView(private val activity: Activity, textSp: Float, pr
         if (expanded != value) { expanded = value; applyState() }
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && boundWidth != w) { boundWidth = w; measureFullText() }
-    }
-
-    private fun measureFullText() {
-        preDraw?.let { if (body.viewTreeObserver.isAlive) body.viewTreeObserver.removeOnPreDrawListener(it) }
-        body.maxLines = Int.MAX_VALUE
-        body.ellipsize = null
-        val listener = object : ViewTreeObserver.OnPreDrawListener {
-            override fun onPreDraw(): Boolean {
-                if (body.viewTreeObserver.isAlive) body.viewTreeObserver.removeOnPreDrawListener(this)
-                preDraw = null
-                collapsible = (body.layout?.lineCount ?: 0) > 4
-                applyState()
-                return !collapsible || expanded
-            }
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val layout = body.layout ?: return
+        val longText = layout.lineCount > 4 || (layout.lineCount == 4 &&
+            (layout.getEllipsisCount(3) > 0 || layout.getLineEnd(3) < body.length()))
+        if (collapsible != longText) {
+            collapsible = longText
+            toggle.visibility = if (longText) VISIBLE else GONE
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
-        preDraw = listener
-        body.viewTreeObserver.addOnPreDrawListener(listener)
-        body.requestLayout()
     }
 
     private fun applyState() {
-        body.maxLines = if (collapsible && !expanded) 4 else Int.MAX_VALUE
-        body.ellipsize = if (collapsible && !expanded) TextUtils.TruncateAt.END else null
-        fade.visibility = if (collapsible && !expanded) VISIBLE else GONE
-        toggleRow.visibility = if (collapsible) VISIBLE else GONE
-        toggle.text = if (expanded) "收起" else "展开"
+        body.maxLines = if (expanded) Int.MAX_VALUE else 4
+        body.ellipsize = if (expanded) null else TextUtils.TruncateAt.END
+        toggle.visibility = if (collapsible) VISIBLE else GONE
+        toggle.text = if (expanded) "收起" else "展开全文"
     }
 
     fun release() {
-        preDraw?.let { if (body.viewTreeObserver.isAlive) body.viewTreeObserver.removeOnPreDrawListener(it) }
-        preDraw = null
         body.setTag(R.id.comment_title_bind_tag, Any())
         body.clearFocus()
         body.text = ""

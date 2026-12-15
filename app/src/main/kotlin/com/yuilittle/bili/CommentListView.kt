@@ -65,17 +65,19 @@ internal class CommentListView(
     private val sortHeader: CommentSectionUi.CommentHeaderBar = CommentSectionUi.CommentHeaderBar(activity) { changeSort() }
     private fun changeSort() {
         pendingRestore = null
+        val headerOffset = header.top - paddingTop
         sort = if (sort == 0) 1 else 0
-        sortHeader.applySort(sort)
+        sortHeaderUpdate()
         reset()
+        setSelectionFromTop(0, headerOffset)
         ensureStarted()
     }
     private val footer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     private val status = TextView(activity).apply {
         textSize = 13f
         gravity = Gravity.CENTER
-        setTextColor(COLOR_MUTED)
-        setPadding(activity.dp(16), activity.dp(20), activity.dp(16), activity.dp(24))
+        minHeight = dp(Ds.Space.huge)
+        setPadding(dp(Ds.Space.lg), dp(Ds.Space.md), dp(Ds.Space.lg), dp(Ds.Space.md))
         setOnClickListener {
             if (loading) return@setOnClickListener
             pageState = pageState.retry()
@@ -114,9 +116,25 @@ internal class CommentListView(
         }
     }
 
+    // ListView 会跳过不可点击条目之间的系统分隔线。
+    private val linePaint = android.graphics.Paint()
+    private val lineInset = activity.dp(Ds.Space.lg)
+    private val lineHeight = Ds.hairline(activity)
+
+    override fun dispatchDraw(canvas: android.graphics.Canvas) {
+        super.dispatchDraw(canvas)
+        linePaint.color = Ds.colors.line
+        for (index in 0 until childCount) {
+            val row = getChildAt(index)
+            if (row !is CommentRowView || firstVisiblePosition + index <= headerViewsCount) continue
+            canvas.drawRect(lineInset.toFloat(), row.top.toFloat(), (width - lineInset).toFloat(),
+                (row.top + lineHeight).toFloat(), linePaint)
+        }
+    }
+
     init {
-        divider = ColorDrawable(Ds.colors.lineSoft)
-        dividerHeight = Ds.hairline(activity)
+        divider = null
+        dividerHeight = 0
         selector = ColorDrawable(Color.TRANSPARENT)
         cacheColorHint = Color.TRANSPARENT
         isVerticalScrollBarEnabled = false
@@ -128,15 +146,35 @@ internal class CommentListView(
             header.addView(CommentRowView(activity, true, true, null, feedback).apply {
                 bind(sheetRoot, owner, oid, type, false) {}
             }, LinearLayout.LayoutParams(-1, -2))
-            header.addView(TextView(activity).apply {
-                text = if (sheetRoot.replyCount > 0) "全部回复  ${sheetRoot.replyCount}" else "全部回复"
-                textSize = 12.5f
-                typeface = Ds.display(bold = true)
-                setTextColor(COLOR_INK)
+            header.addView(LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(Ds.colors.surfaceRaised)
-                setPadding(activity.dp(16), activity.dp(9), activity.dp(16), activity.dp(9))
+                setPadding(dp(Ds.Space.lg), dp(Ds.Space.sm), dp(Ds.Space.lg), dp(Ds.Space.sm))
+                addView(TextView(activity).apply {
+                    text = "全部回复"
+                    textSize = 14f
+                    typeface = Ds.display()
+                    setTextColor(Ds.colors.text)
+                })
+                if (sheetRoot.replyCount > 0) addView(TextView(activity).apply {
+                    text = sheetRoot.replyCount.toString()
+                    textSize = 12f
+                    typeface = Ds.body(true)
+                    setTextColor(Ds.colors.muted)
+                    setPadding(dp(Ds.Space.sm), 0, 0, 0)
+                })
             }, LinearLayout.LayoutParams(-1, -2))
-        } else if (showSort) header.addView(sortHeader, LinearLayout.LayoutParams(-1, -2))
+        } else if (showSort) {
+            sortHeader.titleView.textSize = 15f
+            sortHeader.sortLabel.apply {
+                textSize = 13f
+                gravity = Gravity.CENTER
+                minHeight = dp(Ds.Space.xl)
+            }
+            sortHeader.setPadding(dp(Ds.Space.lg), dp(Ds.Space.sm), dp(Ds.Space.lg), dp(Ds.Space.xs))
+            sortHeaderUpdate()
+            header.addView(sortHeader, LinearLayout.LayoutParams(-1, -2))
+        }
         footer.addView(status, LinearLayout.LayoutParams(-1, -2))
         footer.addView(login, LinearLayout.LayoutParams(-1, -2))
         addHeaderView(header, null, false)
@@ -182,7 +220,7 @@ internal class CommentListView(
         }
         pendingRestore?.takeIf { it.getString("oid") == oid && it.getInt("type") == type }?.let {
             sort = it.getInt("sort").coerceIn(0, 1)
-            sortHeader.applySort(sort)
+            sortHeaderUpdate()
         }
         if (sheetRoot != null) (header.getChildAt(0) as? CommentRowView)?.bind(sheetRoot, owner, oid, type, sheetRoot.id in expanded) {
             if (it) expanded += sheetRoot.id else expanded -= sheetRoot.id
@@ -232,7 +270,7 @@ internal class CommentListView(
         renderStatus()
     }
 
-    private fun sortHeaderUpdate() { sortHeader.applySort(sort) }
+    private fun sortHeaderUpdate() = sortHeader.applySort(sort)
 
     private fun load() {
         if (!enabledForPage || loading || !hasMore || oid.isBlank() || type <= 0) return
@@ -278,14 +316,17 @@ internal class CommentListView(
                     renderStatus()
                     return@fetchCommentPage
                 }
+                val firstPage = !loaded
                 val fresh = append(page.items)
                 if (!loaded && fresh > 0) prefetch = CommentSectionUi.prefetchCommentTopMedia(activity, page.items)
                 loaded = true
                 pageState = pageState.accept(page.nextOffset, page.hasMore, fresh, page.failureReason)
+                val verifyShortPage = firstPage && fresh in 1..3 && hasMore && !failed
                 logPage(if (failed) "comment-cursor-error" else "comment-ok", requestedOffset, page.items.size, fresh, page.nextOffset == requestedOffset && requestedOffset != null)
                 rowAdapter.notifyDataSetChanged()
                 renderStatus()
                 restoreAnchor()
+                if (verifyShortPage && gen == generation && enabledForPage) load()
             }
         }
     }
@@ -293,6 +334,7 @@ internal class CommentListView(
     private fun append(items: List<VideoComment>): Int {
         var count = 0
         items.forEach { item -> if (item.id > 0 && seen.add(item.id)) { rows += item; count++ } }
+        if (count > 0) CommentSectionUi.warmEmotes(activity, rows.subList(rows.size - count, rows.size))
         return count
     }
 
@@ -308,17 +350,24 @@ internal class CommentListView(
     }
 
     private fun renderStatus() {
-        status.visibility = if (loading || failed || rows.isEmpty() || hasMore) VISIBLE else GONE
+        val subject = if (sheetRoot == null) "评论" else "回复"
+        val actionable = !loading && (failed || (loaded && hasMore))
+        status.typeface = Ds.body(bold = actionable)
+        status.setTextColor(if (actionable) Ds.colors.accent else Ds.colors.muted)
         status.text = when {
-            loading -> if (rows.isEmpty()) "正在加载评论…" else "正在加载更多…"
-            failed -> "${if (rows.isEmpty()) "评论加载失败" else "加载更多失败"}：${pageState.failureReason}\n\n点这里重试当前页"
-            !loaded -> "正在加载评论…"
-            rows.isEmpty() && !hasMore -> "暂无评论"
-            manualNext -> "继续加载评论"
-            hasMore -> "上滑加载更多"
-            else -> ""
+            loading && rows.isNotEmpty() -> "正在加载更多…"
+            failed -> {
+                val message = if (rows.isEmpty()) "${subject}加载失败" else "加载更多失败"
+                val reason = pageState.failureReason.orEmpty()
+                if (reason.isBlank()) "$message，点击重试" else "$message：$reason\n点击重试"
+            }
+            loading || !loaded -> "正在加载${subject}…"
+            rows.isEmpty() && !hasMore -> "暂无$subject"
+            manualNext -> "点击继续加载$subject"
+            hasMore -> "上滑或点击加载更多"
+            else -> "没有更多${subject}了"
         }
-        status.isClickable = !loading && (failed || hasMore)
+        status.isClickable = actionable
         login.visibility = if (sheetRoot == null && loaded && !hasMore && !failed && rows.isNotEmpty() && !BiliSessionStore.isLoggedIn(session.cookie)) VISIBLE else GONE
     }
 

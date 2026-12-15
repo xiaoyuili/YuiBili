@@ -35,6 +35,15 @@ class SpaceDynamicDetailActivity : Activity() {
     private lateinit var dynamicItem: SpaceDynamic
     private lateinit var snackHost: FrameLayout
     private lateinit var topBar: LinearLayout
+    private lateinit var barTitle: TextView
+    private lateinit var barAuthor: LinearLayout
+    private lateinit var barAvatar: ImageView
+    private lateinit var barName: TextView
+    private lateinit var bodyAuthor: View
+    private var showingAuthor = false
+    private val authorBounds = android.graphics.Rect()
+    private val scrollListener = android.view.ViewTreeObserver.OnScrollChangedListener { syncBarAuthor() }
+    private val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener { syncBarAuthor() }
     private lateinit var detailHost: LinearLayout
     private lateinit var comments: CommentListView
 
@@ -58,6 +67,14 @@ class SpaceDynamicDetailActivity : Activity() {
             dynamicItem.id.takeIf { it.all(Char::isDigit) }.orEmpty()
         }
         currentCommentType = dynamicItem.commentType ?: 17
+        savedInstanceState?.getBundle("comments")?.let { saved ->
+            val oid = saved.getString("oid")
+            val type = saved.getInt("type")
+            if (!oid.isNullOrBlank() && type > 0) {
+                currentCommentOid = oid
+                currentCommentType = type
+            }
+        }
 
         val root = FrameLayout(this).apply { setBackgroundColor(COLOR_BACKGROUND) }
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -134,6 +151,8 @@ class SpaceDynamicDetailActivity : Activity() {
         setContentView(root)
 
         renderDynamicBody(dynamicItem)
+        topBar.viewTreeObserver.addOnScrollChangedListener(scrollListener)
+        topBar.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
         refreshDynamicDetailIfNeeded()
         comments.restoreState(savedInstanceState?.getBundle("comments"))
         comments.restoreRetainedState(lastNonConfigurationInstance as? CommentListView.RetainedState)
@@ -149,7 +168,7 @@ class SpaceDynamicDetailActivity : Activity() {
             Ds.backIcon(this@SpaceDynamicDetailActivity, COLOR_INK) { finishWithAnim() },
             LinearLayout.LayoutParams(dp(40), dp(40))
         )
-        addView(TextView(this@SpaceDynamicDetailActivity).apply {
+        barTitle = TextView(this@SpaceDynamicDetailActivity).apply {
             text = "动态详情"
             textSize = 16.5f
             typeface = Ds.display(bold = true)
@@ -157,10 +176,56 @@ class SpaceDynamicDetailActivity : Activity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(6), 0, 0, 0)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        barAvatar = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = Ds.circle(COLOR_SOFT_FILL)
+            Ds.clipRounded(this, Ds.Radius.round)
+        }
+        barName = TextView(context).apply {
+            textSize = 15f
+            typeface = Ds.body(bold = true)
+            setTextColor(COLOR_INK)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        barAuthor = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, 0, 0)
+            addView(barAvatar, LinearLayout.LayoutParams(dp(30), dp(30)))
+            addView(barName, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(Ds.Space.sm) })
+            visibility = View.INVISIBLE
+            alpha = 0f
+        }
+        addView(FrameLayout(context).apply {
+            addView(barTitle, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
+            addView(barAuthor, FrameLayout.LayoutParams(-2, -1))
+        }, LinearLayout.LayoutParams(0, -1, 1f))
+    }
+
+    private fun syncBarAuthor() {
+        if (!topBar.isLaidOut) return
+        // 手机列表滚过整个头部后，作者行会随头部一起脱离窗口。
+        val show = if (!bodyAuthor.isAttachedToWindow) comments.firstVisiblePosition > 0
+            else bodyAuthor.height > 0 && !bodyAuthor.getGlobalVisibleRect(authorBounds)
+        if (show == showingAuthor) return
+        showingAuthor = show
+        val incoming = if (show) barAuthor else barTitle
+        val outgoing = if (show) barTitle else barAuthor
+        val reduced = MotionTokens.isReduced(this)
+        incoming.visibility = View.VISIBLE
+        incoming.animate().cancel()
+        outgoing.animate().cancel()
+        val lift = if (reduced) 0f else Ds.dp(this, Ds.Space.xs) * if (show) 1 else -1
+        if (incoming.alpha == 0f) incoming.translationY = lift
+        incoming.animate().alpha(1f).translationY(0f).setDuration(MotionTokens.smallMs)
+            .setInterpolator(MotionTokens.easeOut).start()
+        outgoing.animate().alpha(0f).translationY(-lift).setDuration(MotionTokens.pressMs)
+            .setInterpolator(MotionTokens.easeOut).withEndAction { outgoing.visibility = View.INVISIBLE }.start()
     }
 
     private fun renderDynamicBody(item: SpaceDynamic) {
+        SpaceDynamicCardUi.clearImages(detailHost)
         detailHost.removeAllViews()
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -180,11 +245,18 @@ class SpaceDynamicDetailActivity : Activity() {
                         this@SpaceDynamicDetailActivity,
                         mid,
                         item.authorName.orEmpty(),
-                        item.authorFace.orEmpty()
+                        item.authorFace.orEmpty(),
+                        item.authorVerificationType
                     )
                 }
             }
         }
+        bodyAuthor = authorRow
+        barAuthor.setOnClickListener { authorRow.performClick() }
+        barAuthor.isClickable = authorRow.isClickable
+        barName.text = item.authorName?.ifBlank { null } ?: "哔哩哔哩用户"
+        AvatarVerification.bind(barAvatar, item.authorMid, item.authorVerificationType)
+        CoverLoader.load(barAvatar, item.authorFace.orEmpty(), cropThumb = false, thumbEdge = 128, animate = false)
         val avatar = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = Ds.circle(COLOR_SOFT_FILL)
@@ -193,6 +265,7 @@ class SpaceDynamicDetailActivity : Activity() {
         item.authorFace?.takeIf { it.isNotBlank() }?.let { face ->
             CoverLoader.load(avatar, face, cropThumb = false, thumbEdge = 128, animate = false)
         }
+        AvatarVerification.bind(avatar, item.authorMid, item.authorVerificationType)
         authorRow.addView(avatar, LinearLayout.LayoutParams(dp(40), dp(40)))
 
         val authorMeta = LinearLayout(this).apply {
@@ -343,128 +416,60 @@ class SpaceDynamicDetailActivity : Activity() {
     }
 
     private fun renderImagesSection(parent: LinearLayout, images: List<SpaceImage>) {
-        val urls = images.map { it.url }.filter { it.isNotBlank() }
-        if (urls.isEmpty()) return
-        val contentWidth = (resources.displayMetrics.widthPixels - dp(32)).coerceAtLeast(dp(200))
-
-        if (images.size <= 3) {
-            // 详情页少图采用更舒展的纵向流式大图呈现（单张或多张大图），方便阅读细节
-            images.forEachIndexed { idx, img ->
-                val iw = img.width ?: 0
-                val ih = img.height ?: 0
-                val ratio = if (iw > 0 && ih > 0) ih.toFloat() / iw.toFloat() else 0.72f
-                val isLong = ratio >= 2.0f
-                val targetW = if (isLong) (contentWidth * 0.78f).toInt() else contentWidth
-                val targetH = when {
-                    isLong -> dp(360)
-                    else -> (targetW * ratio.coerceIn(0.45f, 1.45f)).toInt().coerceAtLeast(dp(140))
-                }
-                val frame = FrameLayout(this).apply {
-                    background = rounded(COLOR_COVER, dp(12))
-                    Ds.clipRounded(this, Ds.Radius.control)
-                    isClickable = true
-                    Ds.bindPressFeedback(this, 0.985f)
-                    setOnClickListener {
-                        ImagePreviewDialog.show(this@SpaceDynamicDetailActivity, urls, idx) { msg ->
-                            showFeedback(msg)
-                        }
-                    }
-                }
-                val iv = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    setBackgroundColor(COLOR_COVER)
-                }
-                CoverLoader.load(
-                    iv,
-                    SpaceDynamicCardUi.buildDynamicImageThumbUrl(img, singleMode = true),
-                    cropThumb = false,
-                    animate = false
-                )
-                frame.addView(iv, FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    targetH
-                ))
-                if (isLong) {
-                    frame.addView(TextView(this).apply {
-                        text = "长图"
-                        textSize = 10f
-                        typeface = Ds.body(bold = true)
-                        setTextColor(Color.WHITE)
-                        background = rounded(0x99000000.toInt(), dp(6))
-                        setPadding(dp(7), dp(3), dp(7), dp(3))
-                        includeFontPadding = false
-                    }, FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                        Gravity.BOTTOM or Gravity.END
-                    ).apply { bottomMargin = dp(8); rightMargin = dp(8) })
-                }
-                parent.addView(frame, LinearLayout.LayoutParams(
-                    targetW,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(if (idx == 0) 14 else 8) })
-            }
-            return
+        val pictures = images.filter { it.url.isNotBlank() }
+        if (pictures.isEmpty()) return
+        val urls = pictures.map { it.url }
+        val ratios = pictures.map {
+            val w = it.width ?: 0
+            val h = it.height ?: 0
+            if (w > 0 && h > 0) w.toFloat() / h else 1f
         }
-
-        // 4+ 张图片时在详情页使用完整 3 列（或 4 张时 2 列）网格全部展示（不截断 9 图）
-        val cols = if (images.size == 4) 2 else 3
         val gap = dp(6)
-        val cellSize = ((contentWidth - gap * (cols - 1)) / cols).coerceAtLeast(dp(72))
-        val cellHeight = if (cols == 2) (cellSize * 0.85f).toInt() else cellSize
-        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val rows = images.chunked(cols)
-        rows.forEachIndexed { rIdx, rowItems ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (cIdx in 0 until cols) {
-                if (cIdx >= rowItems.size) {
-                    row.addView(View(this), LinearLayout.LayoutParams(0, cellHeight, 1f).apply {
-                        if (cIdx < cols - 1) rightMargin = gap
-                    })
-                    continue
+        val maxHeight = minOf(dp(560), (resources.displayMetrics.heightPixels * 0.72f).toInt())
+        var start = 0
+        while (start < pictures.size) {
+            val left = pictures.size - start
+            val count = when {
+                pictures.size <= 3 && ratios.all { it > 1.25f } -> 1
+                left == 4 -> 2
+                else -> minOf(left, 3)
+            }
+            val weights = ratios.subList(start, start + count).map { it.coerceIn(0.36f, 2.5f) }
+            val total = weights.sum()
+            val row = object : LinearLayout(this) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val available = minOf(MeasureSpec.getSize(widthMeasureSpec), dp(640))
+                    val gaps = gap * (count - 1)
+                    val height = ((available - gaps) / total).toInt().coerceIn(1, maxHeight)
+                    val width = minOf(available, (total * height).toInt() + gaps)
+                    super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY))
                 }
-                val itemIndex = rIdx * cols + cIdx
-                val img = rowItems[cIdx]
-                val cell = FrameLayout(this).apply {
+            }
+            weights.forEachIndexed { column, weight ->
+                val index = start + column
+                val image = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
                     setBackgroundColor(COLOR_COVER)
-                    Ds.clipRounded(this, Ds.Radius.chip)
-                    isClickable = true
-                    Ds.bindPressFeedback(this, 0.96f)
+                    Ds.clipRounded(this, if (count == 1) Ds.Radius.control else Ds.Radius.hairline)
+                    Ds.bindPressFeedback(this, 0.98f)
                     setOnClickListener {
-                        ImagePreviewDialog.show(this@SpaceDynamicDetailActivity, urls, itemIndex) { msg ->
-                            showFeedback(msg)
-                        }
+                        ImagePreviewDialog.show(this@SpaceDynamicDetailActivity, urls, index) { showFeedback(it) }
+                    }
+                    addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+                        if (r > l && b > t) CoverLoader.loadDetailImage(this, urls[index], maxOf(r - l, b - t))
                     }
                 }
-                val iv = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    setBackgroundColor(COLOR_COVER)
-                }
-                CoverLoader.load(
-                    iv,
-                    SpaceDynamicCardUi.buildDynamicImageThumbUrl(img, singleMode = false),
-                    cropThumb = true,
-                    animate = false
-                )
-                cell.addView(iv, FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                ))
-                row.addView(cell, LinearLayout.LayoutParams(0, cellHeight, 1f).apply {
-                    if (cIdx < cols - 1) rightMargin = gap
+                row.addView(image, LinearLayout.LayoutParams(0, -1, weight).apply {
+                    if (column > 0) leftMargin = gap
                 })
             }
-            grid.addView(row, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                if (rIdx > 0) topMargin = gap
+            parent.addView(row, LinearLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = if (start == 0) dp(14) else gap
             })
+            start += count
         }
-        parent.addView(grid, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(14) })
     }
 
     private fun renderVideoReferenceCard(parent: LinearLayout, video: SpaceVideo) {
@@ -583,10 +588,12 @@ class SpaceDynamicDetailActivity : Activity() {
             if (isFinishing || isDestroyed || fresh == null) return@fetchDynamicDetail
             val prevOid = currentCommentOid
             val prevType = currentCommentType
-            dynamicItem = fresh
+            dynamicItem = if (fresh.authorVerificationType == null && fresh.authorMid != null && fresh.authorMid == dynamicItem.authorMid) {
+                fresh.copy(authorVerificationType = dynamicItem.authorVerificationType)
+            } else fresh
             val nextOid = fresh.commentOid.orEmpty().ifBlank { prevOid }
             val nextType = fresh.commentType ?: prevType
-            renderDynamicBody(fresh)
+            renderDynamicBody(dynamicItem)
             if (nextOid.isNotBlank() && (nextOid != prevOid || nextType != prevType)) {
                 currentCommentOid = nextOid
                 currentCommentType = nextType
@@ -663,6 +670,11 @@ class SpaceDynamicDetailActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (::topBar.isInitialized) {
+            topBar.viewTreeObserver.removeOnScrollChangedListener(scrollListener)
+            topBar.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
+            CoverLoader.clear(barAvatar)
+        }
         if (::comments.isInitialized) comments.dispose()
         detailRequest?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
@@ -685,6 +697,7 @@ class SpaceDynamicDetailActivity : Activity() {
             item.authorMid?.let { root.put("authorMid", it) }
             item.authorName?.let { root.put("authorName", it) }
             item.authorFace?.let { root.put("authorFace", it) }
+            item.authorVerificationType?.let { root.put("authorVerificationType", it) }
             item.pubTs?.let { root.put("pubTs", it) }
             item.pubTime?.let { root.put("pubTime", it) }
             root.put("isPinned", item.isPinned)
@@ -797,6 +810,7 @@ class SpaceDynamicDetailActivity : Activity() {
                     authorMid = if (root.has("authorMid")) root.optLong("authorMid") else null,
                     authorName = root.optString("authorName").ifBlank { null },
                     authorFace = root.optString("authorFace").ifBlank { null },
+                    authorVerificationType = root.optInt("authorVerificationType", -2).takeIf { it in -1..1 },
                     pubTs = if (root.has("pubTs")) root.optLong("pubTs") else null,
                     pubTime = root.optString("pubTime").ifBlank { null },
                     isPinned = root.optBoolean("isPinned", false),

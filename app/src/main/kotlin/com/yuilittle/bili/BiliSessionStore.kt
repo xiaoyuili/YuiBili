@@ -18,6 +18,7 @@ object BiliSessionStore {
     private const val KEY_PROFILE_UID = "profile_uid"
     private const val KEY_PROFILE_UNAME = "profile_uname"
     private const val KEY_PROFILE_FACE = "profile_face"
+    private const val KEY_PROFILE_VERIFICATION = "profile_verification"
     private const val KEY_PROFILE_COINS = "profile_coins"
     private const val KEY_PROFILE_LEVEL = "profile_level"
     private const val KEY_PROFILE_FOLLOWING = "profile_following"
@@ -72,6 +73,7 @@ object BiliSessionStore {
                 uid = uid,
                 uname = prefs.getString(KEY_PROFILE_UNAME, "").orEmpty(),
                 face = prefs.getString(KEY_PROFILE_FACE, "").orEmpty(),
+                verificationType = prefs.getInt(KEY_PROFILE_VERIFICATION, -2).takeIf { it in -1..1 },
                 coins = prefs.getFloat(KEY_PROFILE_COINS, 0f).toDouble(),
                 vipStatus = vipStatus,
                 vipType = vipType,
@@ -128,6 +130,7 @@ object BiliSessionStore {
             ?.putLong(KEY_PROFILE_UID, info.uid)
             ?.putString(KEY_PROFILE_UNAME, info.uname)
             ?.putString(KEY_PROFILE_FACE, info.face)
+            ?.putInt(KEY_PROFILE_VERIFICATION, info.verificationType ?: -2)
             ?.putFloat(KEY_PROFILE_COINS, info.coins.toFloat())
             ?.putInt(KEY_PROFILE_LEVEL, info.level)
             ?.putInt(KEY_PROFILE_FOLLOWING, info.following)
@@ -147,6 +150,7 @@ object BiliSessionStore {
             ?.remove(KEY_PROFILE_UID)
             ?.remove(KEY_PROFILE_UNAME)
             ?.remove(KEY_PROFILE_FACE)
+            ?.remove(KEY_PROFILE_VERIFICATION)
             ?.remove(KEY_PROFILE_COINS)
             ?.remove(KEY_PROFILE_LEVEL)
             ?.remove(KEY_PROFILE_FOLLOWING)

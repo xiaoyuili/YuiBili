@@ -819,13 +819,14 @@ internal object ImagePreviewDialog {
             val fitWidth = vw / dw
             val longImage = dh / dw >= 2.0f && dh * fitWidth > vh * 1.15f
             isLongVertical = longImage
-            val fit = if (longImage) fitWidth else minOf(fitWidth, vh / dh)
+            val alignTop = longImage && !LayoutMode.isTablet
+            val fit = if (alignTop) fitWidth else minOf(fitWidth, vh / dh)
             minScale = fit
-            maxScale = maxOf(fit * 5f, 2.5f)
+            maxScale = maxOf((if (longImage) fitWidth else fit) * 5f, 2.5f)
             baseMatrix.reset()
             baseMatrix.postScale(fit, fit)
             val dx = (vw - dw * fit) / 2f
-            val dy = if (longImage) 0f else (vh - dh * fit) / 2f
+            val dy = if (alignTop) 0f else (vh - dh * fit) / 2f
             baseMatrix.postTranslate(dx, dy)
             matrix.set(baseMatrix)
             imageMatrix = matrix
@@ -866,6 +867,10 @@ internal object ImagePreviewDialog {
             val tracker = velocityTracker ?: VelocityTracker.obtain().also { velocityTracker = it }
             tracker.addMovement(event)
             if (event.actionMasked == MotionEvent.ACTION_DOWN) stopFling()
+            if (LayoutMode.isTablet && event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                if (pagerMode == 1) onPagerDrag?.invoke(0f)
+                pagerMode = 2
+            }
             if (!scaleDetector.isInProgress && currentScale <= minScale * 1.05f) {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {

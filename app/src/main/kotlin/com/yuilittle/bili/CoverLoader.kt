@@ -92,7 +92,7 @@ object CoverLoader {
 
     private const val MAX_PENDING_THUMB_TASKS = 32
     private const val MAX_PREFETCH_IN_FLIGHT = 2
-    private const val SCROLL_LOOKAHEAD_RATIO = 0.75f
+    private const val SCROLL_LOOKAHEAD_RATIO = 1.25f
     private const val SCROLL_RETAIN_BEHIND_RATIO = 0.25f
 
     /** 可取消的预取句柄，切 Tab/排序/退出页面时释放对应预取任务。 */
@@ -140,9 +140,9 @@ object CoverLoader {
         var retry: Runnable? = null
     }
 
-    private class Flight(val key: Key, val executor: ThreadPoolExecutor, var priority: Int) {
+    private class Flight(val key: Key, val executor: ThreadPoolExecutor, @Volatile var priority: Int) {
         val targets = LinkedHashSet<Binding>()
-        lateinit var work: Runnable
+        @Volatile lateinit var work: Runnable
         @Volatile var cancelled = false
         @Volatile var call: Call? = null
         @Volatile var lastPercent = -1
@@ -164,7 +164,7 @@ object CoverLoader {
 
         fun cancel() {
             cancelled = true
-            executor.remove(work)
+            if (!executor.remove(work) && executor === thumbnails) diskDecodePool.remove(work)
             call?.cancel()
         }
     }
@@ -217,7 +217,7 @@ object CoverLoader {
     ) {
         if (rawUrl.isBlank()) return
         val appContext = context.applicationContext
-        val effectiveEdge = if (original) ORIGINAL_EDGE else thumbEdge.coerceIn(64, THUMB_EDGE)
+        val effectiveEdge = if (original) ORIGINAL_EDGE else normalizeThumbEdge(thumbEdge)
         val key = resolveCoverKey(rawUrl, original, cropThumb, effectiveEdge, allowAnimatedGif = false) ?: return
         if (memory(key).get(key) != null) return
         val startPrefetch = Runnable {
@@ -307,21 +307,23 @@ object CoverLoader {
                 null
             } catch (_: IllegalArgumentException) {
                 null
+            } catch (_: OutOfMemoryError) {
+                null
             }
             main.post {
-                if (prefetches[key] === flight) prefetches.remove(key)
-                if (result is Result.Still && result.bitmap.allocationByteCount <= memory(key).maxSize()) {
-                    memory(key).put(key, result.bitmap)
-                    rememberThumbKey(key)
-                }
                 if (flights[key] === flight) {
                     finish(flight, result)
+                } else if (prefetches[key] === flight) {
+                    prefetches.remove(key)
+                    if (result is Result.Still && result.bitmap.allocationByteCount <= memory(key).maxSize()) {
+                        memory(key).put(key, result.bitmap)
+                        rememberThumbKey(key)
+                    }
                 }
             }
         }
-        flight.work = if (executor === thumbnails) PrioritizedTask(priority, action = rawWork) else rawWork
         try {
-            executor.execute(flight.work)
+            submitImage(appContext, flight, rawWork)
         } catch (_: RejectedExecutionException) {
             prefetches.remove(key)
         }
@@ -394,6 +396,21 @@ object CoverLoader {
             cachedThumbnail(rawUrl)?.let(image::setImageBitmap)
         }
         request(binding)
+    }
+
+    fun loadDetailImage(image: ImageView, url: String, displayEdge: Int) {
+        val edge = when {
+            displayEdge <= 400 -> 480
+            displayEdge <= 640 -> 720
+            displayEdge <= 960 -> 1080
+            displayEdge <= 1320 -> 1440
+            else -> 1920
+        }
+        val key = resolveCoverKey(url, original = false, thumbEdge = edge, allowAnimatedGif = false, detail = true)
+            ?: return clear(image)
+        if (bindingFor(image)?.key == key) return
+        request(bind(image, key, url, crop = false, animate = false, priority = PRIORITY_NORMAL,
+            onFailure = { load(it, url, cropThumb = false, animate = false) }))
     }
 
     fun loadLocal(image: ImageView, path: String, edge: Int, onFailure: ((ImageView) -> Unit)? = null) {
@@ -541,13 +558,39 @@ object CoverLoader {
             }
             main.post { finish(flight, result) }
         }
-        flight.work = if (executor === thumbnails) PrioritizedTask(binding.priority, action = rawWork) else rawWork
         try {
-            flight.executor.execute(flight.work)
+            submitImage(context, flight, rawWork)
         } catch (_: RejectedExecutionException) {
             flights.remove(flightKey)
             binding.flight = null
             retryWhenCapacityReturns(binding)
+        }
+    }
+
+    private fun submitImage(context: Context, flight: Flight, rawWork: Runnable) {
+        if (flight.executor !== thumbnails) {
+            flight.work = rawWork
+            flight.executor.execute(rawWork)
+            return
+        }
+        // 先在独立解码池查磁盘，缓存命中不用等网络槽位。未命中才进入下载优先队列。
+        val probe = Runnable {
+            if (flight.cancelled) return@Runnable
+            if (isDiskCached(context, flight.key)) {
+                rawWork.run()
+            } else {
+                // 未命中时直接转交下载池，避免等主线程完成整屏卡片布局。
+                val download = PrioritizedTask(flight.priority, action = rawWork)
+                flight.work = download
+                if (!flight.cancelled) thumbnails.execute(download)
+            }
+        }
+        flight.work = probe
+        try {
+            diskDecodePool.execute(probe)
+        } catch (_: RejectedExecutionException) {
+            flight.work = PrioritizedTask(flight.priority, action = rawWork)
+            thumbnails.execute(flight.work)
         }
     }
 
@@ -590,7 +633,7 @@ object CoverLoader {
         if (binding.key.gif) return isGifVisible(image)
         if (!image.isShown || image.windowVisibility != View.VISIBLE) return false
         if (binding.key.original) return true
-        // 优先直接判断全局可见；在 ScrollView 内（如评论区）额外允许向下 0.75 屏、向上 0.25 屏的受控提前加载，
+        // 优先直接判断全局可见；在 ScrollView 内（如评论区）额外允许向下 1.25 屏、向上 0.25 屏的受控提前加载，
         // 避免滑进屏幕才开始下载，同时确保横向隐藏在另一 Tab 的页面不会提前全量拉图。
         if (image.getGlobalVisibleRect(visibleBounds)) return true
         if (isInsideViewportParent(image)) return true
@@ -640,7 +683,9 @@ object CoverLoader {
 
     private class Viewport(private val observer: ViewTreeObserver) {
         private val waiting = LinkedHashSet<Binding>()
+        private var scheduled = false
         private val dispatch = Runnable {
+            scheduled = false
             val ready = waiting.filter { binding ->
                 val image = binding.image.get()
                 image == null || canRequest(binding, image)
@@ -682,7 +727,8 @@ object CoverLoader {
         }
 
         private fun schedule() {
-            main.removeCallbacks(dispatch)
+            if (scheduled) return
+            scheduled = true
             main.post(dispatch)
         }
     }
@@ -1137,7 +1183,8 @@ internal fun resolveCoverKey(
     crop: Boolean = false,
     thumbEdge: Int = THUMB_EDGE,
     allowAnimatedGif: Boolean = true,
-    large: Boolean = false
+    large: Boolean = false,
+    detail: Boolean = false
 ): CoverLoader.Key? {
     val normalized = when {
         raw.startsWith("//") -> "https:$raw"
@@ -1155,7 +1202,9 @@ internal fun resolveCoverKey(
     } else null
     val base = if (suffixAt == null) path else path.substring(0, suffixAt)
     val gif = allowAnimatedGif && base.endsWith(".gif", ignoreCase = true)
-    if (gif || original) {
+    if (detail && isCdn && base.contains("/bfs/")) {
+        builder.encodedPath("$base@${thumbEdge}w_${thumbEdge}h.webp")
+    } else if (gif || original) {
         builder.encodedPath(base)
     } else if (isCdn && suffixAt == null) {
         val suffix = when {

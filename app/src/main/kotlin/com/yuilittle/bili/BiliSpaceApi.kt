@@ -32,7 +32,8 @@ data class SpaceHeader(
     val following: Long?,
     val likes: Long?,
     val followState: FollowState,
-    val isSelf: Boolean
+    val isSelf: Boolean,
+    val verificationType: Int? = null
 )
 
 data class SpaceVideo(
@@ -85,7 +86,8 @@ data class SpaceDynamic(
     val title: String? = null,
     val commentOid: String? = null,
     val commentType: Int? = null,
-    val supportsDetail: Boolean = false
+    val supportsDetail: Boolean = false,
+    val authorVerificationType: Int? = null
 )
 
 data class DynamicSearchCheckpoint(
@@ -1001,6 +1003,7 @@ object BiliSpaceApi {
             mid = parsedMid,
             name = name,
             face = face,
+            verificationType = AvatarVerification.type(data),
             sign = sign,
             level = level,
             vipLabel = vipLabel,
@@ -1031,6 +1034,7 @@ object BiliSpaceApi {
             mid = parsedMid,
             name = cleanHtml(card.optSafeString("name")).ifBlank { "哔哩哔哩用户" },
             face = normalizeUrl(card.optSafeString("face")).ifBlank { null },
+            verificationType = AvatarVerification.type(card),
             sign = cleanHtml(card.optSafeString("sign")).ifBlank { null },
             level = level,
             vipLabel = vipLabel,
@@ -1230,6 +1234,7 @@ object BiliSpaceApi {
             authorMid = authorMid,
             authorName = authorName,
             authorFace = authorFace,
+            authorVerificationType = AvatarVerification.type(author),
             pubTs = pubTs,
             pubTime = pubTime,
             text = text,

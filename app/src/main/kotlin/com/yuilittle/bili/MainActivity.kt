@@ -235,9 +235,7 @@ class MainActivity : Activity() {
             }
         }
         TabletRailNav.DEST_DOWNLOADS -> DownloadPageView(this, initialTab = DownloadPageView.TAB_VIDEO, onClose = null)
-        TabletRailNav.DEST_FAVORITES -> TabletFavoritesPageView(this, restoredFavorites.also { restoredFavorites = null }) {
-            showTabletDestination(TabletRailNav.DEST_FAVORITES_SEARCH, animate = true)
-        }
+        TabletRailNav.DEST_FAVORITES -> TabletFavoritesPageView(this, restoredFavorites.also { restoredFavorites = null })
         TabletRailNav.DEST_HISTORY -> TabletHistoryPageView(this, restoredHistory.also { restoredHistory = null }) {
             showTabletDestination(TabletRailNav.DEST_HISTORY_SEARCH, animate = true)
         }
@@ -316,6 +314,7 @@ class MainActivity : Activity() {
                 showTabletDestination(tabletSearchScope(currentTabletDest)!!.parentDestination, animate = true)
                 return
             }
+            if (curView is TabletFavoritesPageView && curView.handleBack()) return
             if (curView is DownloadPageView && curView.handleBack()) return
             if (currentTabletDest != TabletRailNav.DEST_HOME) {
                 showTabletDestination(TabletRailNav.DEST_HOME, animate = true)

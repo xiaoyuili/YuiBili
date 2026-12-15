@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Rect
-import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -27,9 +26,7 @@ import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.GridView
 import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -62,9 +59,8 @@ class SearchActivity : Activity() {
     private var lastPgcItems: List<PgcMedia> = emptyList()
 
     private lateinit var suggestions: LinearLayout
-    private lateinit var historySection: LinearLayout
-    private lateinit var historyChips: HistoryChipLayout
-    private lateinit var clearHistoryAction: TextView
+    private lateinit var idleScroll: ScrollView
+    private lateinit var historySection: SearchHistorySection
     private lateinit var searchAction: TextView
     private lateinit var loadingSpinner: BrandSpinnerView
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -85,28 +81,7 @@ class SearchActivity : Activity() {
     /** 带关键词直接进入（评论区热词）：已直接出结果，不应再自动弹键盘。 */
     private var presetQueryMode = false
 
-    // ── 重写后的搜索筛选状态（排序标签 + 筛选项面板） ──────────────
-    private var sortMode = SortMode.DEFAULT
-    private var filterDuration = 0
-    private lateinit var filterBar: LinearLayout
-    private lateinit var sortTabIndicator: View
-    private val sortTabViews = ArrayList<TextView>()
-    private lateinit var durationChip: LinearLayout
-    private lateinit var durationChipIcon: View
-    private lateinit var durationChipLabel: TextView
-    private lateinit var durationChipChevron: View
-    private lateinit var filterResetBtn: TextView
-    private lateinit var filterScrim: View
-    private lateinit var filterSheet: LinearLayout
-    private var filterSheetVisible = false
-
-    private enum class SortMode(val label: String, val orderParam: String) {
-        DEFAULT("综合", ""),
-        PLAY_DESC("最多播放", "click"),
-        LATEST("最新发布", "pubdate"),
-    }
-
-    private val filterDurationOptions = listOf("全部时长", "5 分钟+", "10 分钟+", "30 分钟+", "1 小时+")
+    private lateinit var filterBar: SearchResultTabs
     private var lastSuggestionKeyword = ""
     private var cachedSuggestions: List<String> = emptyList()
 
@@ -140,13 +115,8 @@ class SearchActivity : Activity() {
                 rightMargin = dp(Ds.Space.xs)
             }
         )
-        filterBar = createFilterStrip().apply { visibility = View.GONE }
-        root.addView(
-            filterBar,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
-                topMargin = dp(2)
-            }
-        )
+        filterBar = SearchResultTabs(this) { loadVideos(currentSearchKeyword) }
+        root.addView(filterBar, LinearLayout.LayoutParams(-1, -2))
 
         contentHost = FrameLayout(this).apply {
             alpha = 0f
@@ -154,15 +124,18 @@ class SearchActivity : Activity() {
             clipChildren = false
         }
         val contentColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        historySection = createHistorySection()
-        contentColumn.addView(
-            historySection,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(20)
-                leftMargin = dp(Ds.Space.sm)
-                rightMargin = dp(Ds.Space.sm)
-            }
-        )
+        historySection = SearchHistorySection(this, ::searchTerm)
+        val idle = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Ds.Space.sm), dp(Ds.Space.md), dp(Ds.Space.sm), dp(Ds.Space.xl))
+            addView(historySection, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(Ds.Space.md) })
+            addView(SearchDiscoveryView(this@SearchActivity, ::searchTerm), LinearLayout.LayoutParams(-1, -2))
+        }
+        idleScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(idle)
+        }
+        contentColumn.addView(idleScroll, LinearLayout.LayoutParams(-1, -1))
 
         resultsHost = FrameLayout(this).apply {
             clipChildren = false
@@ -252,39 +225,12 @@ class SearchActivity : Activity() {
                 bottomMargin = dp(24)
             }
         )
-        contentColumn.addView(resultsHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        filterBar.attach(resultsHost)
+        filterBar.pager.visibility = View.GONE
+        contentColumn.addView(filterBar.pager, LinearLayout.LayoutParams(-1, 0, 1f))
         contentHost.addView(
             contentColumn,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        )
-
-        // 筛选面板与轻遮罩（浮在结果网格上方，不改变底部网格布局高度和滚动位置）
-        filterScrim = View(this).apply {
-            setBackgroundColor(Ds.colors.scrim)
-            alpha = 0f
-            visibility = View.GONE
-            isClickable = true
-            setOnClickListener { hideFilterSheet() }
-        }
-        contentHost.addView(
-            filterScrim,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        )
-        filterSheet = createFilterSheet().apply {
-            visibility = View.GONE
-            elevation = dp(12).toFloat()
-        }
-        contentHost.addView(
-            filterSheet,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            ).apply {
-                leftMargin = dp(Ds.Space.xs)
-                rightMargin = dp(Ds.Space.xs)
-                topMargin = dp(4)
-            }
         )
 
         // Suggestions are an independent floating layer: they never consume
@@ -355,6 +301,7 @@ class SearchActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (::resultAdapter.isInitialized) resultAdapter.cancelPrefetch()
         topScroller?.cancel()
         pendingSuggestion?.let { mainHandler.removeCallbacks(it) }
         pgcRequestGeneration += 1
@@ -365,10 +312,6 @@ class SearchActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (filterSheetVisible) {
-            hideFilterSheet()
-            return
-        }
         navigateBack()
     }
 
@@ -583,504 +526,26 @@ class SearchActivity : Activity() {
         stateAction.setOnClickListener(null)
     }
 
-    // ── 重写后的筛选条（与首页推荐/热门同款胶囊指示器 + 右侧紧凑时长筛选胶囊） ──
-
-    private fun createFilterStrip(): LinearLayout {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(Ds.Space.xs), 0, dp(Ds.Space.xs), 0)
-        }
-
-        // 左侧：与首页「推荐 | 热门」一致的滑动胶囊排序标签组
-        val sortHost = FrameLayout(this)
-        sortTabIndicator = PillIndicatorView(this).apply {
-            fillColor = Ds.colors.accentSoft
-        }
-        sortHost.addView(
-            sortTabIndicator,
-            FrameLayout.LayoutParams(dp(72), dp(28), Gravity.CENTER_VERTICAL or Gravity.START)
-        )
-        val sortStrip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        sortTabViews.clear()
-        SortMode.values().forEachIndexed { index, mode ->
-            val tab = TextView(this).apply {
-                text = mode.label
-                textSize = 13.5f
-                typeface = Ds.body(mode == sortMode)
-                gravity = Gravity.CENTER
-                maxLines = 1
-                includeFontPadding = false
-                setPadding(dp(12), 0, dp(12), 0)
-                isClickable = true
-                isFocusable = true
-                contentDescription = "排序：${mode.label}"
-                setOnClickListener { selectSortMode(mode) }
-            }
-            sortTabViews += tab
-            sortStrip.addView(
-                tab,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-                    if (index > 0) leftMargin = dp(Ds.Space.xs)
-                }
-            )
-        }
-        sortHost.addView(
-            sortStrip,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        )
-        sortHost.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            moveSortIndicator(animate = false)
-        }
-
-        val sortScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(
-                sortHost,
-                FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT)
-            )
-        }
-        bar.addView(sortScroll, LinearLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT, 1f))
-
-        // 右侧：时长筛选胶囊 + 激活态快捷重置
-        durationChip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), 0, dp(9), 0)
-            isClickable = true
-            isFocusable = true
-            contentDescription = "筛选时长"
-            Ds.bindPressFeedback(this, 0.95f)
-            setOnClickListener { toggleFilterSheet() }
-        }
-        durationChipIcon = Ds.filterIcon(this, COLOR_MUTED, 1.6f)
-        durationChipLabel = TextView(this).apply {
-            text = "筛选"
-            textSize = 12.5f
-            typeface = Ds.body()
-            maxLines = 1
-            includeFontPadding = false
-            setPadding(dp(5), 0, dp(3), 0)
-        }
-        durationChipChevron = Ds.toggleChevron(this, COLOR_MUTED, 1.6f, expanded = false)
-        durationChip.addView(durationChipIcon, LinearLayout.LayoutParams(dp(13), dp(13)))
-        durationChip.addView(
-            durationChipLabel,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        )
-        durationChip.addView(durationChipChevron, LinearLayout.LayoutParams(dp(12), dp(12)))
-        bar.addView(
-            durationChip,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply {
-                leftMargin = dp(Ds.Space.xs)
-            }
-        )
-
-        filterResetBtn = TextView(this).apply {
-            text = "重置"
-            textSize = 12f
-            typeface = Ds.body()
-            gravity = Gravity.CENTER
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(8), 0, dp(4), 0)
-            visibility = View.GONE
-            isClickable = true
-            isFocusable = true
-            contentDescription = "重置搜索筛选"
-            Ds.bindPressFeedback(this, 0.92f)
-            setOnClickListener { resetFilters() }
-        }
-        bar.addView(filterResetBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)))
-
-        refreshFilterStripUi(animateIndicator = false)
-        return bar
-    }
-
-    private fun createFilterSheet(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        background = Ds.card(this@SearchActivity, COLOR_SURFACE, Ds.colors.lineSoft, Ds.Radius.card)
-        setPadding(dp(Ds.Space.lg), dp(Ds.Space.md), dp(Ds.Space.lg), dp(Ds.Space.lg))
-        isClickable = true
-        populateFilterSheet(this)
-    }
-
-    private fun populateFilterSheet(sheet: LinearLayout) {
-        sheet.removeAllViews()
-        // 标题行
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(
-            TextView(this).apply {
-                text = "视频时长"
-                textSize = 13f
-                typeface = Ds.body(true)
-                setTextColor(COLOR_INK)
-            },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        if (filterDuration != 0 || sortMode != SortMode.DEFAULT) {
-            header.addView(
-                TextView(this).apply {
-                    text = "恢复默认"
-                    textSize = 12f
-                    typeface = Ds.body(true)
-                    setTextColor(COLOR_ROSE)
-                    setPadding(dp(8), dp(4), dp(2), dp(4))
-                    isClickable = true
-                    isFocusable = true
-                    Ds.bindPressFeedback(this, 0.94f)
-                    setOnClickListener { resetFilters() }
-                }
-            )
-        }
-        sheet.addView(
-            header,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        )
-
-        // 时长流式胶囊选项
-        val chipFlow = HistoryChipLayout(this).apply {
-            setPadding(0, dp(Ds.Space.md), 0, 0)
-        }
-        filterDurationOptions.forEachIndexed { index, label ->
-            val selected = index == filterDuration
-            val chip = TextView(this).apply {
-                text = label
-                textSize = 12.5f
-                typeface = Ds.body(selected)
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                setTextColor(if (selected) COLOR_ROSE else COLOR_INK)
-                background = if (selected) {
-                    Ds.pill(this@SearchActivity, Ds.colors.accentSoft, COLOR_ROSE)
-                } else {
-                    Ds.pill(this@SearchActivity, COLOR_CARD, Ds.colors.lineSoft)
-                }
-                setPadding(dp(14), dp(7), dp(14), dp(7))
-                isClickable = true
-                isFocusable = true
-                contentDescription = "时长筛选：$label"
-                Ds.bindPressFeedback(this, 0.95f)
-                setOnClickListener { selectDurationFilter(index) }
-            }
-            chipFlow.addView(
-                chip,
-                ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            )
-        }
-        sheet.addView(
-            chipFlow,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        )
-    }
-
-    private fun selectSortMode(next: SortMode) {
-        if (sortMode == next) {
-            if (filterSheetVisible) hideFilterSheet()
-            return
-        }
-        sortMode = next
-        refreshFilterStripUi(animateIndicator = true)
-        if (filterSheetVisible) hideFilterSheet()
-        if (showingResultPage && currentSearchKeyword.isNotBlank()) {
-            performSearch()
-        }
-    }
-
-    private fun selectDurationFilter(index: Int) {
-        val changed = filterDuration != index
-        filterDuration = index
-        refreshFilterStripUi(animateIndicator = false)
-        populateFilterSheet(filterSheet)
-        mainHandler.postDelayed({ hideFilterSheet() }, 90L)
-        if (changed && showingResultPage && currentSearchKeyword.isNotBlank()) {
-            mainHandler.postDelayed({ performSearch() }, 130L)
-        }
-    }
-
-    private fun resetFilters() {
-        val changed = sortMode != SortMode.DEFAULT || filterDuration != 0
-        sortMode = SortMode.DEFAULT
-        filterDuration = 0
-        refreshFilterStripUi(animateIndicator = true)
-        populateFilterSheet(filterSheet)
-        hideFilterSheet()
-        if (changed && showingResultPage && currentSearchKeyword.isNotBlank()) {
-            performSearch()
-        }
-    }
-
-    private fun refreshFilterStripUi(animateIndicator: Boolean) {
-        if (!::sortTabIndicator.isInitialized) return
-        SortMode.values().forEachIndexed { index, mode ->
-            val tab = sortTabViews.getOrNull(index) ?: return@forEachIndexed
-            val selected = mode == sortMode
-            tab.setTextColor(if (selected) COLOR_ROSE else COLOR_MUTED)
-            tab.typeface = Ds.body(selected)
-            tab.animate().cancel()
-            tab.animate()
-                .alpha(if (selected) 1f else 0.80f)
-                .setDuration(170L)
-                .setInterpolator(MotionTokens.easeOut)
-                .start()
-        }
-        moveSortIndicator(animate = animateIndicator)
-
-        val durationActive = filterDuration != 0
-        val chipHighlight = durationActive || filterSheetVisible
-        val chipTint = if (chipHighlight) COLOR_ROSE else COLOR_MUTED
-        durationChip.background = if (chipHighlight) {
-            Ds.pill(this, Ds.colors.accentSoft)
-        } else {
-            Ds.pill(this, COLOR_SURFACE, Ds.colors.lineSoft)
-        }
-        durationChipLabel.text = if (durationActive) filterDurationOptions[filterDuration] else "时长"
-        durationChipLabel.setTextColor(if (chipHighlight) COLOR_ROSE else COLOR_INK)
-        durationChipLabel.typeface = Ds.body(chipHighlight)
-        durationChipIcon.tag = chipTint
-        durationChipIcon.invalidate()
-        durationChipChevron.tag = chipTint
-        durationChipChevron.invalidate()
-        durationChipChevron.animate().cancel()
-        durationChipChevron.animate()
-            .rotation(if (filterSheetVisible) 180f else 0f)
-            .setDuration(180L)
-            .setInterpolator(MotionTokens.easeOut)
-            .start()
-
-        val anyFilterActive = durationActive || sortMode != SortMode.DEFAULT
-        filterResetBtn.visibility = if (anyFilterActive) View.VISIBLE else View.GONE
-    }
-
-    private fun moveSortIndicator(animate: Boolean) {
-        val target = sortTabViews.getOrNull(sortMode.ordinal) ?: return
-        target.post {
-            val w = target.width.coerceAtLeast(dp(44))
-            val lp = sortTabIndicator.layoutParams
-            if (lp.width != w) {
-                lp.width = w
-                sortTabIndicator.layoutParams = lp
-            }
-            val targetX = target.left.toFloat().coerceAtLeast(0f)
-            if (animate && !MotionTokens.isReduced(this)) {
-                DsSpring.animate(
-                    sortTabIndicator,
-                    androidx.dynamicanimation.animation.DynamicAnimation.TRANSLATION_X,
-                    targetX,
-                    DsSpring.SETTLE_STIFFNESS,
-                    DsSpring.SETTLE_DAMPING
-                )
-            } else {
-                (sortTabIndicator.getTag(R.id.ds_spring_tx) as? androidx.dynamicanimation.animation.SpringAnimation)?.cancel()
-                sortTabIndicator.translationX = targetX
-            }
-        }
-    }
-
-    private fun toggleFilterSheet() {
-        if (filterSheetVisible) hideFilterSheet() else showFilterSheet()
-    }
-
-    private fun showFilterSheet() {
-        if (filterSheetVisible) return
-        filterSheetVisible = true
-        populateFilterSheet(filterSheet)
-        refreshFilterStripUi(animateIndicator = false)
-
-        filterScrim.animate().cancel()
-        filterScrim.visibility = View.VISIBLE
-        filterScrim.alpha = 0f
-        filterScrim.animate().alpha(1f).setDuration(160L).setInterpolator(MotionTokens.easeOut).start()
-
-        filterSheet.animate().cancel()
-        filterSheet.visibility = View.VISIBLE
-        filterSheet.alpha = 0f
-        filterSheet.translationY = -dp(8).toFloat()
-        filterSheet.scaleY = 0.94f
-        filterSheet.pivotY = 0f
-        filterSheet.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .scaleY(1f)
-            .setDuration(200L)
-            .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
-            .start()
-    }
-
-    private fun hideFilterSheet() {
-        if (!filterSheetVisible) return
-        filterSheetVisible = false
-        refreshFilterStripUi(animateIndicator = false)
-
-        filterScrim.animate().cancel()
-        filterScrim.animate()
-            .alpha(0f)
-            .setDuration(140L)
-            .setInterpolator(MotionTokens.easeOut)
-            .withEndAction {
-                if (!filterSheetVisible) filterScrim.visibility = View.GONE
-            }
-            .start()
-
-        filterSheet.animate().cancel()
-        filterSheet.animate()
-            .alpha(0f)
-            .translationY(-dp(6).toFloat())
-            .scaleY(0.95f)
-            .setDuration(140L)
-            .setInterpolator(PathInterpolator(0.4f, 0f, 1f, 1f))
-            .withEndAction {
-                if (!filterSheetVisible) {
-                    filterSheet.visibility = View.GONE
-                    filterSheet.alpha = 1f
-                    filterSheet.translationY = 0f
-                    filterSheet.scaleY = 1f
-                }
-            }
-            .start()
-    }
-
-    private fun createHistorySection(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        visibility = View.GONE
-        val header = LinearLayout(this@SearchActivity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(
-            TextView(this@SearchActivity).apply {
-                text = "搜索历史"
-                textSize = 15f
-                typeface = Ds.display(bold = true)
-                setTextColor(COLOR_INK)
-            },
-            LinearLayout.LayoutParams(0, dp(34), 1f)
-        )
-        clearHistoryAction = TextView(this@SearchActivity).apply {
-            text = "清空"
-            textSize = 13f
-            typeface = Ds.body(true)
-            gravity = Gravity.CENTER
-            setTextColor(COLOR_ROSE)
-            isClickable = true
-            isFocusable = true
-            contentDescription = "清空全部搜索历史"
-            Ds.bindPressFeedback(this, 0.92f)
-            setOnClickListener { confirmClearHistory() }
-        }
-        header.addView(clearHistoryAction, LinearLayout.LayoutParams(dp(52), dp(34)))
-        addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34)))
-        historyChips = HistoryChipLayout(this@SearchActivity).apply {
-            setPadding(0, dp(6), 0, dp(4))
-        }
-        addView(historyChips, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-    }
-
     private fun showSearchHistory() {
-        if (showingResultPage) {
-            historySection.visibility = View.GONE
-            return
-        }
-        val values = SearchHistoryStore.load(this)
-        historyChips.removeAllViews()
-        if (values.isEmpty()) {
-            historySection.visibility = View.GONE
-            if (input.text.toString().trim().isBlank()) {
-                showState("输入关键词，搜索公开视频")
-            } else {
-                hideState()
-            }
-            return
-        }
-        values.forEach {
-            historyChips.addView(
-                historyChip(it),
-                ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            )
-        }
-        historySection.visibility = View.VISIBLE
+        idleScroll.visibility = if (showingResultPage) View.GONE else View.VISIBLE
+        if (showingResultPage) return
         hideState()
+        historySection.refresh()
     }
 
-    private fun historyChip(keyword: String): View = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        background = Ds.pill(this@SearchActivity, COLOR_SURFACE, Ds.colors.lineSoft)
-        setPadding(dp(12), 0, dp(4), 0)
-        contentDescription = "历史搜索：$keyword"
-        Ds.bindPressFeedback(this, 0.96f)
-        val label = TextView(this@SearchActivity).apply {
-            text = keyword
-            textSize = 13f
-            typeface = Ds.body()
-            setTextColor(COLOR_INK)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        addView(label, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)))
-        val remove = FrameLayout(this@SearchActivity).apply {
-            isClickable = true
-            isFocusable = true
-            contentDescription = "删除历史：$keyword"
-            Ds.bindPressFeedback(this, 0.90f)
-            addView(
-                Ds.closeIcon(this@SearchActivity, Ds.colors.subtle, 1.55f),
-                FrameLayout.LayoutParams(dp(12), dp(12), Gravity.CENTER)
-            )
-            setOnClickListener {
-                SearchHistoryStore.remove(this@SearchActivity, keyword)
-                showSearchHistory()
-            }
-        }
-        addView(remove, LinearLayout.LayoutParams(dp(26), dp(30)).apply { leftMargin = dp(2) })
-        setOnClickListener {
-            suppressTextWatcher = true
-            input.setText(keyword)
-            input.setSelection(input.text.length)
-            suppressTextWatcher = false
-            pendingSuggestion?.let { mainHandler.removeCallbacks(it) }
-            BiliApi.cancelSuggestions()
-            performSearch()
-        }
-    }
-
-    private fun confirmClearHistory() {
-        android.app.AlertDialog.Builder(this)
-            .setTitle("清空搜索历史？")
-            .setMessage("这只会删除本机保存的搜索词，无法恢复。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("清空") { _, _ ->
-                SearchHistoryStore.clear(this)
-                showSearchHistory()
-            }
-            .show()
+    private fun searchTerm(keyword: String) {
+        suppressTextWatcher = true
+        input.setText(keyword)
+        input.setSelection(input.text.length)
+        suppressTextWatcher = false
+        pendingSuggestion?.let { mainHandler.removeCallbacks(it) }
+        BiliApi.cancelSuggestions()
+        performSearch()
     }
 
     private fun onKeywordChanged(raw: String) {
         pendingSuggestion?.let { mainHandler.removeCallbacks(it) }
-        cancelFirstScreenGate()
-        if (searchInProgress) {
-            searchGeneration += 1
-            searchInProgress = false
-            hideLoading()
-            VideoCardUi.toggleSkeleton(skeletonGrid, false)
-        }
-        if (showingResultPage) {
-            showingResultPage = false
-            hideFilterSheet()
-            filterBar.animate().cancel()
-            filterBar.visibility = View.GONE
-            resultAdapter.replace(emptyList(), animateNew = false)
-            if (::pgcRow.isInitialized) clearPgcHeader()
-            showState("输入关键词，搜索公开视频")
-        }
+        if (showingResultPage) clearResults()
         val keyword = raw.trim()
         if (keyword.isBlank()) {
             hideSuggestions()
@@ -1225,32 +690,36 @@ class SearchActivity : Activity() {
             return
         }
         SearchHistoryStore.record(this, keyword)
-        ++searchGeneration
-        currentSearchKeyword = keyword
-        searchPage = 0
-        searchEndReached = false
-        showingResultPage = true
-        topScroller?.cancel()
-        topButton.setShown(false, animate = false)
-        historySection.visibility = View.GONE
-        searchInProgress = true
-        loadingNextPage = false
         pendingSuggestion?.let { mainHandler.removeCallbacks(it) }
         hideSuggestions()
-        hideFilterSheet()
         hideKeyboard()
+        historySection.finishManaging()
+        idleScroll.visibility = View.GONE
+        filterBar.start(keyword)
+        filterBar.pager.visibility = View.VISIBLE
+        if (!showingResultPage) {
+            filterBar.visibility = View.VISIBLE
+            MotionTokens.enter(filterBar, MotionTokens.isReduced(this), liftPx = -dp(5).toFloat())
+        }
+        showingResultPage = true
+        currentSearchKeyword = keyword
+        loadVideos(keyword)
+    }
+
+    private fun loadVideos(keyword: String) {
+        ++searchGeneration
+        searchInProgress = true
+        searchPage = 0
+        searchEndReached = false
+        loadingNextPage = false
+        pagingSpinner.visibility = View.GONE
+        topScroller?.cancel()
+        topButton.setShown(false, animate = false)
         resultAdapter.replace(emptyList(), animateNew = false)
         hideState()
         if (::pgcRow.isInitialized) clearPgcHeader()
         cancelFirstScreenGate()
         VideoCardUi.toggleSkeleton(skeletonGrid, true)
-        if (filterBar.visibility != View.VISIBLE) {
-            filterBar.visibility = View.VISIBLE
-            filterBar.alpha = 0f
-            filterBar.translationY = -dp(5).toFloat()
-            filterBar.animate().alpha(1f).translationY(0f).setDuration(180L).start()
-            refreshFilterStripUi(animateIndicator = false)
-        }
         mainHandler.postDelayed({
             if (searchInProgress) showLoading()
         }, SEARCH_BUTTON_PULSE_MS)
@@ -1258,8 +727,9 @@ class SearchActivity : Activity() {
         // 避免 PGC 后到把 header 从 GONE 撑开、把已经渲染的首屏列表整体下推。
         val gate = FirstScreen(keyword, searchGeneration)
         firstScreen = gate
-        if (keyword == lastPgcKeyword) {
-            // 同关键词（切换排序/时长）复用已拿到的番剧区，不再重拉也不再闪
+        if (filterBar.filters != VideoFilters()) {
+            gate.pgcSettled = true
+        } else if (keyword == lastPgcKeyword) {
             gate.pgcItems = lastPgcItems
             gate.pgcSettled = true
         } else {
@@ -1296,7 +766,14 @@ class SearchActivity : Activity() {
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         header.addView(titleRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        val scroller = HorizontalScrollView(this).apply {
+        val scroller = object : HorizontalScrollView(this@SearchActivity) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN && canScrollHorizontally(1)) {
+                    filterBar.pager.requestDisallowInterceptTouchEvent(true)
+                }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             isFillViewport = false
@@ -1396,6 +873,7 @@ class SearchActivity : Activity() {
         val videos = gate.videos
         val pgc = gate.pgcItems
         if (videos == null && pgc.isEmpty()) {
+            searchEndReached = true
             VideoCardUi.toggleSkeleton(skeletonGrid, false)
             showState(
                 message = "搜索暂不可用：${gate.error}",
@@ -1413,8 +891,10 @@ class SearchActivity : Activity() {
         if (videos.isNullOrEmpty() && pgc.isEmpty()) {
             VideoCardUi.toggleSkeleton(skeletonGrid, false)
             searchEndReached = true
-            if (filterDuration != 0 || sortMode != SortMode.DEFAULT) {
-                showState("没有找到符合当前筛选的公开视频", actionText = "重置筛选") { resetFilters() }
+            if (filterBar.filters != VideoFilters()) {
+                showState("没有找到符合当前筛选的公开视频", actionText = "重置筛选") {
+                    filterBar.commit(VideoFilters())
+                }
             } else {
                 showState("没有找到相关公开视频")
             }
@@ -1561,7 +1041,8 @@ class SearchActivity : Activity() {
             pagingSpinner.visibility = View.VISIBLE
             pagingSpinner.startSpinning()
         }
-        BiliApi.search(keyword, page, sortMode.orderParam, searchDurationParam()) callback@{ videos, error ->
+        val filters = filterBar.filters
+        BiliApi.search(keyword, page, filters.order, filters.duration) callback@{ videos, error ->
             if (requestGeneration != searchGeneration || !showingResultPage || currentSearchKeyword != keyword) return@callback
             if (!initial) {
                 loadingNextPage = false
@@ -1571,28 +1052,9 @@ class SearchActivity : Activity() {
                 // 首屏不直接渲染：交给聚合器与 PGC 一起提交，避免先后插入导致下推
                 val gate = firstScreen
                 if (gate == null || gate.generation != requestGeneration) return@callback
-                if (videos == null) {
-                    gate.videos = null
-                    gate.error = error
-                    gate.ugcSettled = true
-                    commitFirstScreenIfReady()
-                    return@callback
-                }
-                if (videos.isEmpty()) {
-                    gate.videos = emptyList()
-                    gate.ugcSettled = true
-                    commitFirstScreenIfReady()
-                    return@callback
-                }
-                val additions = applyClientFilters(videos.filter { it.bvid.isNotBlank() })
                 searchPage = page
-                if (additions.isEmpty() && filterDuration != 0 && page < SEARCH_FILTER_SCAN_PAGES) {
-                    // 精确时长筛选在客户端做，多扫几页避免稀疏筛选直接空白；
-                    // 骨架屏与 PGC 聚合保持挂起，扫到有效结果再一次性提交。
-                    requestSearchPage(page + 1, initial = true)
-                    return@callback
-                }
-                gate.videos = additions
+                gate.videos = videos?.filter { it.bvid.isNotBlank() }
+                gate.error = error
                 gate.ugcSettled = true
                 commitFirstScreenIfReady()
                 return@callback
@@ -1604,7 +1066,7 @@ class SearchActivity : Activity() {
             }
 
             val known = resultAdapter.bvids()
-            val additions = applyClientFilters(videos.filter { it.bvid.isNotBlank() && it.bvid !in known })
+            val additions = videos.filter { it.bvid.isNotBlank() && it.bvid !in known }
             searchPage = page
             if (additions.isNotEmpty()) {
                 val firstVisible = results.firstVisiblePosition
@@ -1616,26 +1078,6 @@ class SearchActivity : Activity() {
                     results.setSelectionFromTop(target, firstTop)
                 }
             }
-        }
-    }
-
-    // Bilibili's duration parameter uses disjoint ranges and cannot represent
-    // 5+/10+/30+ accurately. Keep the server query broad and apply exact minimums locally.
-    private fun searchDurationParam(): Int = 0
-
-    private fun applyClientFilters(items: List<VideoItem>): List<VideoItem> {
-        val minimumSeconds = when (filterDuration) {
-            1 -> 5 * 60
-            2 -> 10 * 60
-            3 -> 30 * 60
-            4 -> 60 * 60
-            else -> 0
-        }
-        val filtered = if (minimumSeconds > 0) items.filter { it.duration >= minimumSeconds } else items
-        return when (sortMode) {
-            SortMode.LATEST -> filtered.sortedByDescending { it.publishedAt }
-            SortMode.PLAY_DESC -> filtered.sortedByDescending { it.views }
-            SortMode.DEFAULT -> filtered
         }
     }
 
@@ -1691,7 +1133,7 @@ class SearchActivity : Activity() {
         topButton.setShown(visible)
     }
 
-    private fun resetToSearchEntry() {
+    private fun clearResults(resetTabs: Boolean = false) {
         searchGeneration += 1
         pgcRequestGeneration += 1
         cancelFirstScreenGate()
@@ -1705,14 +1147,19 @@ class SearchActivity : Activity() {
         showingResultPage = false
         topScroller?.cancel()
         topButton.setShown(false, animate = false)
-        hideFilterSheet()
+        filterBar.dismiss()
+        filterBar.pager.visibility = View.GONE
+        if (resetTabs) filterBar.start("", VideoFilters(), page = 0) else filterBar.start("")
         filterBar.animate().cancel()
         filterBar.visibility = View.GONE
         hideLoading()
         VideoCardUi.toggleSkeleton(skeletonGrid, false)
         hideSuggestions()
         resultAdapter.replace(emptyList(), animateNew = false)
-        showState("修改关键词后再次搜索")
+    }
+
+    private fun resetToSearchEntry() {
+        clearResults(resetTabs = true)
         input.requestFocus()
         input.setSelection(input.text.length)
         showSearchHistory()
@@ -1795,55 +1242,6 @@ class SearchActivity : Activity() {
         window.returnTransition = Fade().apply { duration = SEARCH_SURFACE_FADE_MS }
     }
 
-    /** Lightweight wrapping layout for local-history bubbles & filter duration chips. */
-    private inner class HistoryChipLayout(context: Context) : ViewGroup(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val availableWidth = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0)
-            var cursorX = 0
-            var cursorY = 0
-            var rowHeight = 0
-            for (index in 0 until childCount) {
-                val child = getChildAt(index)
-                if (child.visibility == View.GONE) continue
-                child.measure(
-                    MeasureSpec.makeMeasureSpec(availableWidth, MeasureSpec.AT_MOST),
-                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-                )
-                if (cursorX > 0 && cursorX + child.measuredWidth > availableWidth) {
-                    cursorX = 0
-                    cursorY += rowHeight + dp(HISTORY_CHIP_GAP)
-                    rowHeight = 0
-                }
-                cursorX += child.measuredWidth + dp(HISTORY_CHIP_GAP)
-                rowHeight = maxOf(rowHeight, child.measuredHeight)
-            }
-            val contentHeight = if (childCount == 0) 0 else cursorY + rowHeight
-            setMeasuredDimension(
-                resolveSize(availableWidth + paddingLeft + paddingRight, widthMeasureSpec),
-                resolveSize(contentHeight + paddingTop + paddingBottom, heightMeasureSpec)
-            )
-        }
-
-        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-            val availableWidth = (right - left - paddingLeft - paddingRight).coerceAtLeast(0)
-            var cursorX = paddingLeft
-            var cursorY = paddingTop
-            var rowHeight = 0
-            for (index in 0 until childCount) {
-                val child = getChildAt(index)
-                if (child.visibility == View.GONE) continue
-                if (cursorX > paddingLeft && cursorX + child.measuredWidth > paddingLeft + availableWidth) {
-                    cursorX = paddingLeft
-                    cursorY += rowHeight + dp(HISTORY_CHIP_GAP)
-                    rowHeight = 0
-                }
-                child.layout(cursorX, cursorY, cursorX + child.measuredWidth, cursorY + child.measuredHeight)
-                cursorX += child.measuredWidth + dp(HISTORY_CHIP_GAP)
-                rowHeight = maxOf(rowHeight, child.measuredHeight)
-            }
-        }
-    }
-
     /** 搜索结果复用与首页完全同源的 VideoCardUi 卡片（手机 2 列，平板自适应 3~4 列）。 */
     private inner class SearchVideoAdapter : BaseAdapter() {
         private val videos = ArrayList<VideoItem>()
@@ -1855,7 +1253,23 @@ class SearchActivity : Activity() {
         private val coverHeight = VideoCardUi.coverHeight(cardWidth, compactTablet = isTabletLayout)
         private val cardHeight = VideoCardUi.cardHeight(coverHeight, this@SearchActivity, compactTablet = isTabletLayout)
 
+        private var prefetch: CoverLoader.PrefetchHandle? = null
+
+        fun cancelPrefetch() {
+            prefetch?.cancel()
+            prefetch = null
+        }
+
+        private fun warmCovers(items: List<VideoItem>) {
+            cancelPrefetch()
+            val specs = items.take(cols * 2).map {
+                CoverLoader.PrefetchSpec(it.cover, cropThumb = true, thumbEdge = 480)
+            }
+            prefetch = CoverLoader.prefetchBatch(this@SearchActivity, specs)
+        }
+
         fun replace(items: List<VideoItem>, animateNew: Boolean) {
+            warmCovers(items)
             videos.clear()
             videos.addAll(items)
             pendingAnimations.clear()
@@ -1872,6 +1286,7 @@ class SearchActivity : Activity() {
 
         fun appendWindowed(items: List<VideoItem>): Int {
             if (items.isEmpty()) return 0
+            warmCovers(items)
             val removeCount = FeedPagingPolicy.trimFromStart(videos.size, items.size)
             if (removeCount > 0) {
                 val dropped = videos.subList(0, removeCount)
@@ -1950,6 +1365,7 @@ class SearchActivity : Activity() {
                 holder = holder,
                 video = video,
                 showPublishDate = true,
+                showZeroDanmaku = true,
                 contentDescriptionPrefix = SEARCH_CARD_ROW
             )
             if (pendingAnimations.remove(video.bvid)) {
@@ -1975,7 +1391,6 @@ class SearchActivity : Activity() {
         const val SEARCH_LOAD_AHEAD_ROWS = 2
         const val MAX_PGC_CARDS = 8
         const val PGC_COUNT_TITLE_ID = 0x50474301
-        const val SEARCH_FILTER_SCAN_PAGES = 4
         /** PGC 首屏宽限窗：UGC 先回时最多等这么久，超时则本轮不插番剧区，避免后插下推。 */
         const val PGC_FIRST_SCREEN_GRACE_MS = 260L
         const val SEARCH_CARD_ROW = "search_card_row"
@@ -1987,7 +1402,6 @@ class SearchActivity : Activity() {
         const val SEARCH_BUTTON_PULSE_MS = 90L
         const val SUGGESTION_EXPAND_DURATION_MS = 170L
         const val SUGGESTION_COLLAPSE_DURATION_MS = 120L
-        const val HISTORY_CHIP_GAP = 8
 
         /** 打开搜索页并直接搜索指定关键词（评论区热词等）。 */
         fun openWithQuery(context: android.content.Context, query: String) {

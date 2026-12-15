@@ -349,7 +349,33 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         private var cachedSnapshotVideos: List<VideoItem> = emptyList()
         private var cachedSnapshotPage = 0
         private var cachedSnapshotScannedPage = 0
-        private var cachedKnownIds: Set<String> = emptySet()
+        private val recommendations = FeedPagingPolicy.Recommendations<VideoItem> { it.bvid }
+        private val screenTarget get() = if (isTabletLayout) gridColumns * 3 else 6
+        private var exposureScheduled = false
+        private val exposure = Runnable {
+            exposureScheduled = false
+            if (!active || selectedTab != tab || !grid.isShown || grid.windowVisibility != View.VISIBLE) return@Runnable
+            val visible = ArrayList<String>()
+            for (i in 0 until grid.childCount) {
+                val child = grid.getChildAt(i)
+                val height = minOf(child.bottom, grid.height - grid.paddingBottom) - maxOf(child.top, grid.paddingTop)
+                if (height <= 0 || height * 2 < child.height || !child.isShown) continue
+                val video = (child.tag as? VideoCardUi.Holder)?.boundVideo ?: continue
+                visible.add(video.bvid)
+            }
+            if (visible.isNotEmpty()) RecommendHistory.record(context, visible, System.currentTimeMillis())
+        }
+
+        private fun scheduleExposure() {
+            if (tab != TAB_RECOMMEND || exposureScheduled || !active || selectedTab != tab) return
+            exposureScheduled = true
+            grid.postDelayed(exposure, 150L)
+        }
+
+        private fun selectedRecommendations(allowOlder: Boolean): List<VideoItem> {
+            val now = System.currentTimeMillis()
+            return recommendations.select(screenTarget, allowOlder) { RecommendHistory.age(context, it, now) }
+        }
         private var bestFallbackItems: List<VideoItem> = emptyList()
         private var bestFallbackPage = 0
         private var latestScannedCursor = 0
@@ -447,6 +473,10 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                         totalItemCount: Int
                     ) {
                         if (selectedTab == tab) {
+                            scheduleExposure()
+                            if (active && userHasScrolled && visibleItemCount > 0 && !isScrollingUp) {
+                                warmNextRow(firstVisibleItem + visibleItemCount)
+                            }
                             if (isTabletLayout) {
                                 syncTabletTopButton()
                             }
@@ -505,6 +535,7 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 (grid.firstVisiblePosition == 0 && (grid.getChildAt(0)?.top ?: grid.paddingTop) >= grid.paddingTop - dp(4))
 
         fun activate() {
+            scheduleExposure()
             loadSnapshot()
             startEntryRefresh()
         }
@@ -526,8 +557,22 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         }
 
         private var feedPrefetchHandle: CoverLoader.PrefetchHandle? = null
+        private var nextRowHandle: CoverLoader.PrefetchHandle? = null
+        private var nextRowStart = -1
+
+        private fun warmNextRow(start: Int) {
+            if (start == nextRowStart || start >= adapter.count) return
+            nextRowStart = start
+            nextRowHandle?.cancel()
+            val specs = (start until minOf(start + gridColumns, adapter.count)).map {
+                CoverLoader.PrefetchSpec(adapter.getItem(it).cover, cropThumb = true, thumbEdge = 480)
+            }
+            nextRowHandle = CoverLoader.prefetchBatch(context, specs)
+        }
 
         private fun prefetchFirstScreenCovers(items: List<VideoItem>) {
+            nextRowHandle?.cancel()
+            nextRowStart = -1
             feedPrefetchHandle?.cancel()
             val maxPrefetch = if (isTabletLayout) 12 else 6
             val specs = items.take(maxPrefetch).mapNotNull { v ->
@@ -559,23 +604,22 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 cachedSnapshotVideos = state.videos
                 cachedSnapshotPage = page
                 cachedSnapshotScannedPage = lastScannedPage
-                cachedKnownIds = state.videos.mapTo(HashSet(state.videos.size)) { it.bvid }
                 if (state.videos.isNotEmpty()) {
                     // 磁盘快照就绪立即铺首屏（即使稍后触发自动刷新，也先让用户秒看内容、零骨架空白等待）
                     showSkeleton(false)
-                    prefetchFirstScreenCovers(state.videos)
                     adapter.replace(state.videos, animateNew = false)
-                    pendingAnchor?.let { anchor ->
+                    val position = pendingAnchor?.let { anchor ->
                         val found = adapter.indexOf(anchor.bvid)
-                        val position = if (found >= 0) found else anchor.position.coerceIn(0, adapter.count - 1)
-                        grid.setSelectionFromTop(position, anchor.offset)
-                    }
+                        if (found >= 0) found else anchor.position.coerceIn(0, adapter.count - 1)
+                    } ?: 0
+                    val start = position - position % gridColumns
+                    prefetchFirstScreenCovers(state.videos.subList(start, state.videos.size))
+                    pendingAnchor?.let { grid.setSelectionFromTop(position, it.offset) }
                     pendingAnchor = null
                     if (!refreshPending) {
                         cachedSnapshotVideos = emptyList()
                         cachedSnapshotPage = 0
                         cachedSnapshotScannedPage = 0
-                        cachedKnownIds = emptySet()
                     }
                 }
                 startEntryRefresh()
@@ -613,6 +657,11 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         }
 
         fun pauseRequests() {
+            grid.removeCallbacks(exposure)
+            exposureScheduled = false
+            nextRowHandle?.cancel()
+            nextRowHandle = null
+            nextRowStart = -1
             feedPrefetchHandle?.cancel()
             feedPrefetchHandle = null
             if (activeCall != null) {
@@ -754,25 +803,19 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 val nextCursor = FeedPagingPolicy.scannedCursor(candidatePage, result.endReached, tab == TAB_POPULAR)
                 latestScannedCursor = nextCursor
                 hasLatestScannedCursor = true
-                val distinctItems = result.items.distinctBy { it.bvid }
-                if (distinctItems.isNotEmpty() && bestFallbackItems.isEmpty()) {
-                    bestFallbackItems = distinctItems
+                val additions = adapter.newItems(result.items)
+                val ready = if (tab == TAB_RECOMMEND) {
+                    recommendations.add(additions)
+                    bestFallbackItems = selectedRecommendations(allowOlder = true)
                     bestFallbackPage = candidatePage
-                }
-                // 若当前屏幕尚未展示任何视频，第一份非空网络结果立即上屏，不再继续多页空等扫描
-                if (adapter.count == 0 && distinctItems.isNotEmpty()) {
-                    cancelRefreshBudgetTimer()
-                    commitFreshList(distinctItems, candidatePage, nextCursor)
-                    return@callback
-                }
-                val hasUnseen = if (adapter.count > 0) {
-                    adapter.newItems(distinctItems).isNotEmpty()
+                    val fresh = selectedRecommendations(allowOlder = false)
+                    fresh.takeIf { it.size >= screenTarget || (adapter.count == 0 && it.isNotEmpty()) }
                 } else {
-                    distinctItems.any { it.bvid !in cachedKnownIds }
+                    result.items.distinctBy { it.bvid }.takeIf { additions.isNotEmpty() }
                 }
-                if (hasUnseen) {
+                if (ready != null) {
                     cancelRefreshBudgetTimer()
-                    commitFreshList(distinctItems, candidatePage, nextCursor)
+                    commitFreshList(ready, candidatePage, nextCursor)
                     return@callback
                 }
 
@@ -816,7 +859,6 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
             cachedSnapshotVideos = emptyList()
             cachedSnapshotPage = 0
             cachedSnapshotScannedPage = 0
-            cachedKnownIds = emptySet()
             bestFallbackItems = emptyList()
             bestFallbackPage = 0
             hasLatestScannedCursor = false
@@ -829,8 +871,7 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
             finishRefresh()
             // 平板 4 列 × 3 行一屏展示 12 张，但 B 站推荐接口单次常只回 10~11 条（过滤广告/直播后）；
             // 若提交后不足一整屏（12 张），立即静默补拉下一页填满 3 行，不再留空缺等用户下滑。
-            val minFullScreenCount = if (isTabletLayout) gridColumns * 3 else 6
-            if (!reachedEnd && adapter.count in 1 until minFullScreenCount) {
+            if (!reachedEnd && adapter.count in 1 until screenTarget) {
                 grid.post { if (active && selectedTab == tab) loadMore() }
             } else {
                 grid.postOnAnimation(appendWhenNearEnd)
@@ -838,7 +879,7 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         }
 
         private fun commitBestFallbackIfAvailable(): Boolean {
-            if (adapter.count > 0 || bestFallbackItems.isEmpty()) return false
+            if (bestFallbackItems.isEmpty() || (!manuallyRefreshing && userHasScrolled && adapter.count > 0)) return false
             val items = bestFallbackItems
             val p = bestFallbackPage
             val cursor = if (hasLatestScannedCursor) latestScannedCursor else p
@@ -854,7 +895,6 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
             cachedSnapshotVideos = emptyList()
             cachedSnapshotPage = 0
             cachedSnapshotScannedPage = 0
-            cachedKnownIds = emptySet()
             bestFallbackItems = emptyList()
             bestFallbackPage = 0
             hasLatestScannedCursor = false
@@ -890,7 +930,11 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
 
                 val popular = tab == TAB_POPULAR
                 lastScannedPage = FeedPagingPolicy.scannedCursor(candidatePage, result.endReached, popular)
-                val additions = adapter.newItems(result.items)
+                val unseen = adapter.newItems(result.items)
+                val additions = if (popular) unseen else {
+                    recommendations.add(unseen)
+                    selectedRecommendations(allowOlder = result.endReached || skippedPages >= FeedPagingPolicy.MAX_APPEND_SKIP_PAGES)
+                }
                 if (additions.isEmpty()) {
                     when {
                         popular && result.endReached && !didWrap ->
@@ -945,11 +989,14 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         private fun saveSnapshot() = FeedStore.saveState(context, tab, adapter.snapshot(), page, lastScannedPage)
 
         private fun cancelAppendUiState() {
+            recommendations.clear()
             loadingMore = false
             showBottomLoader(false)
         }
 
         private fun finishRefresh() {
+            recommendations.clear()
+            bestFallbackItems = emptyList()
             refreshing = false
             manuallyRefreshing = false
             grid.setRefreshing(false)

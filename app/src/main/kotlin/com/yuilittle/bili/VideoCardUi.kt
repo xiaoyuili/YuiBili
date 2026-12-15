@@ -26,6 +26,8 @@ internal object VideoCardUi {
     const val CARD_SPACING_DP = 5
     const val CARD_SHADOW_INSET_DP = 2
     const val CARD_FOOTER_DP = 72
+    /** 底部 UP 主行的固定高度，隐藏该行时从卡片高度中扣除。 */
+    const val BOTTOM_ROW_DP = 24
 
     fun cardWidth(
         context: Context,
@@ -40,8 +42,14 @@ internal object VideoCardUi {
     fun coverHeight(cardWidth: Int, compactTablet: Boolean = false): Int =
         if (compactTablet) cardWidth * 9 / 16 else cardWidth * 10 / 16
 
-    fun cardHeight(coverHeight: Int, context: Context, compactTablet: Boolean = false): Int =
-        coverHeight + context.dp(if (compactTablet) 62 else CARD_FOOTER_DP)
+    fun cardHeight(
+        coverHeight: Int,
+        context: Context,
+        compactTablet: Boolean = false,
+        hideOwnerRow: Boolean = false
+    ): Int = coverHeight +
+        context.dp(if (compactTablet) 62 else CARD_FOOTER_DP) -
+        (if (hideOwnerRow) context.dp(BOTTOM_ROW_DP) else 0)
 
     data class Holder(
         val cover: ImageView,
@@ -62,6 +70,8 @@ internal object VideoCardUi {
         cardWidth: Int = cardWidth(context),
         coverHeight: Int = coverHeight(cardWidth),
         cardHeight: Int = cardHeight(coverHeight, context),
+        /** 不创建底部 UP 主行（个人主页投稿页使用）。 */
+        hideOwnerRow: Boolean = false,
     ): LinearLayout {
         val borderPx = Ds.hairline(context)
         val card = LinearLayout(context).apply {
@@ -114,6 +124,7 @@ internal object VideoCardUi {
 
         val overlayRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
             gravity = Gravity.CENTER_VERTICAL
             setPadding(context.dp(7), 0, context.dp(7), context.dp(5))
         }
@@ -245,7 +256,9 @@ internal object VideoCardUi {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
-        card.addView(bottomRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(24)))
+        if (!hideOwnerRow) {
+            card.addView(bottomRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(24)))
+        }
 
         card.tag = Holder(
             cover, viewsText, danmakuIcon, danmakuText, duration,
@@ -261,11 +274,20 @@ internal object VideoCardUi {
         video: VideoItem,
         showPublishDate: Boolean = false,
         contentDescriptionPrefix: String? = null,
+        /** 弹幕为 0 时也显示“0”，保证时长始终靠右。 */
+        showZeroDanmaku: Boolean = false,
+        /** 隐藏底部 UP 主行（个人主页投稿页已处于该 UP 主空间内）。 */
+        hideOwnerRow: Boolean = false,
     ) {
         if (holder.boundVideo !== video) {
             holder.boundVideo = video
             val viewsStr = formatViews(video.views)
-            val danmakuStr = if (video.danmakuCount > 0L) formatViews(video.danmakuCount) else ""
+            // formatViews(0) 返回 "--"，零弹幕场景需要显式显示 "0"
+            val danmakuStr = when {
+                video.danmakuCount > 0L -> formatViews(video.danmakuCount)
+                showZeroDanmaku -> "0"
+                else -> ""
+            }
             val ownerStr = video.owner.ifBlank { "未知UP主" }
             val reasonStr = video.rcmdReason.trim()
             val durationStr = formatDuration(video.duration)
@@ -278,18 +300,27 @@ internal object VideoCardUi {
                 holder.danmakuText.text = danmakuStr
             } else {
                 holder.danmakuIcon.visibility = View.GONE
-                holder.danmakuText.visibility = View.GONE
+                // 弹幕栏承担剩余宽度，隐藏时仍需把时长推到右侧。
+                holder.danmakuText.visibility = View.INVISIBLE
+                holder.danmakuText.text = ""
             }
             holder.duration.text = durationStr
-            if (reasonStr.isNotEmpty()) {
+            if (hideOwnerRow) {
+                // 投稿页不展示 UP 主：整行隐藏，让标题与封面占满卡片
+                holder.reasonBadge.visibility = View.GONE
+                holder.upBadge.visibility = View.GONE
+                holder.owner.visibility = View.GONE
+                holder.extraDotMeta.visibility = View.GONE
+            } else if (reasonStr.isNotEmpty()) {
                 holder.reasonBadge.visibility = View.VISIBLE
                 holder.reasonBadge.text = reasonStr
                 holder.upBadge.visibility = View.GONE
-                holder.owner.text = ""
+                holder.owner.visibility = View.GONE
                 holder.extraDotMeta.visibility = View.GONE
             } else {
                 holder.reasonBadge.visibility = View.GONE
                 holder.upBadge.visibility = View.VISIBLE
+                holder.owner.visibility = View.VISIBLE
                 holder.owner.text = ownerStr
                 if (showPublishDate && video.publishedAt > 0L) {
                     holder.extraDotMeta.visibility = View.VISIBLE

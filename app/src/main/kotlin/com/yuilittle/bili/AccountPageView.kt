@@ -568,7 +568,12 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
         }
-        statRow.addView(buildStat("关注", cardFollowing), LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        statRow.addView(buildStat("关注", cardFollowing).apply {
+            minimumHeight = dp(Ds.Space.huge)
+            isFocusable = true
+            Ds.bindPressFeedback(this)
+            setOnClickListener { context.startActivity(Intent(context, FollowingActivity::class.java)) }
+        }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         statRow.addView(
             View(context).apply { setBackgroundColor(Ds.colors.lineSoft) },
             LayoutParams(Ds.hairline(context), dp(24))
@@ -1033,8 +1038,14 @@ class AccountPageView(context: Context) : LinearLayout(context) {
         profileBound = true
     }
 
+    private var followingRevision = FollowingVisits.revision
+
     private fun loadProfile(soft: Boolean = false) {
         val now = System.currentTimeMillis()
+        if (followingRevision != FollowingVisits.revision) {
+            followingRevision = FollowingVisits.revision
+            lastProfileFetchAt = 0L
+        }
         if (soft && profileBound && now - lastProfileFetchAt < 60_000L) return
         if (profileInFlight && soft) return
 
@@ -1122,6 +1133,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
         if (prev == null || prev.uid != info.uid) {
             cardUid.text = "UID ${info.uid}"
         }
+        AvatarVerification.bindProfile(cardAvatar, info.uid, info.verificationType)
         val faceUrl = if (info.face.isNotBlank()) info.face + "@128w_128h.webp" else ""
         if ((allowAvatarReload || lastProfileFace.isBlank()) && faceUrl.isNotBlank() && faceUrl != lastProfileFace) {
             lastProfileFace = faceUrl
@@ -1267,7 +1279,8 @@ class AccountPageView(context: Context) : LinearLayout(context) {
         profileBound = false
         lastBoundProfile = null
         lastProfileFace = ""
-        cardAvatar.setImageDrawable(null)
+        AvatarVerification.bind(cardAvatar, null, null)
+        CoverLoader.clear(cardAvatar)
         stopQrPolling()
         qrImage.setImageDrawable(null)
         qrBitmap = null

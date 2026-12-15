@@ -183,15 +183,9 @@ internal object CommentSectionUi {
             val c = Ds.colors
             titleView.text = if (isLatest) "最新评论" else "热门评论"
             sortLabel.text = if (isLatest) "按时间" else "按热度"
-            // 「按热度」与「按时间」是同等切换状态，保持一致的中性配色，不因切到按时间而突然高亮
-            sortLabel.setTextColor(c.muted)
-            sortIcon.setTint(c.muted)
-            sortPill.background = Ds.pill(
-                context,
-                fill = c.surfaceRaised,
-                border = c.lineSoft,
-                borderPx = Ds.hairline(context)
-            )
+            sortLabel.setTextColor(c.accent)
+            sortIcon.setTint(c.accent)
+            sortPill.contentDescription = if (isLatest) "当前按时间，点击按热度排序" else "当前按热度，点击按时间排序"
         }
     }
 
@@ -323,6 +317,7 @@ internal object CommentSectionUi {
         row.addView(avatarFrame, LinearLayout.LayoutParams(activity.dp(avatarSize), activity.dp(avatarSize)).apply {
             topMargin = activity.dp(2)
         })
+        AvatarVerification.bind(avatarFrame, comment.userMid, comment.verificationType)
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -513,10 +508,12 @@ internal object CommentSectionUi {
         textSize = 10f
         typeface = Ds.body(bold = true)
         includeFontPadding = false
-        setTextColor(COLOR_ROSE)
-        background = Ds.pill(activity, COLOR_ROSE_SOFT, COLOR_ROSE and 0x33FFFFFF, Ds.hairline(activity))
+        val pinned = label == "置顶"
+        setTextColor(if (pinned) Ds.colors.accent else Ds.colors.cold)
+        background = Ds.card(activity, if (pinned) Ds.colors.accentSoft else Ds.colors.surfaceRaised, radiusDp = Ds.Space.xs)
         gravity = Gravity.CENTER
-        setPadding(activity.dp(7), activity.dp(2), activity.dp(7), activity.dp(2))
+        maxLines = 1
+        setPadding(activity.dp(5), activity.dp(2), activity.dp(5), activity.dp(2))
     }
 
     private fun buildExpandableCommentText(
@@ -656,6 +653,8 @@ internal object CommentSectionUi {
      * - 仅预取前 4 条评论，配图最多 4 张 + 头像最多 4 张（合计最多 8 张），配图优先；
      * - 返回 PrefetchHandle，供切集/切换排序/销毁页面时随时取消。
      */
+    fun warmEmotes(context: Context, comments: List<VideoComment>) = InlineEmotes.warm(context, comments)
+
     fun prefetchCommentTopMedia(
         context: Context,
         comments: List<VideoComment>
@@ -823,9 +822,9 @@ internal object CommentSectionUi {
 
     fun buildCommentUpBadge(activity: Activity): TextView = TextView(activity).apply {
         text = "UP"
-        textSize = 9.5f
+        textSize = 10f
         typeface = Ds.body(bold = true)
-        setTextColor(Color.WHITE)
+        setTextColor(Ds.colors.onAccent)
         includeFontPadding = false
         background = Ds.card(activity, COLOR_ROSE, 0, radiusDp = 4, borderPx = 0)
         gravity = Gravity.CENTER
@@ -872,9 +871,9 @@ internal object CommentSectionUi {
             span.append("：")
             span.append(commentSpannable(activity, sub.content, sub.emotes, emoteSizeDp = 17, mentions = sub.mentions))
             text = span
-            textSize = 13f
+            textSize = 13.5f
             setTextColor(COLOR_INK)
-            setLineSpacing(2.5f * density, 1f)
+            setLineSpacing(3f * density, 1f)
             setPadding(0, 0, 0, 0)
             setTextIsSelectable(false)
             maxLines = 2
@@ -908,11 +907,13 @@ internal object CommentSectionUi {
         private val thumbPath = Path()
         private var key = CommentLikeKey(BiliSessionStore.snapshot().epoch, commentType, targetOid, comment.id)
         private val listener = CommentLikes.Listener { state ->
+            val resize = liked != state.liked || likes != state.count
             liked = state.liked
             likes = state.count
             inFlight = state.pending
             isEnabled = !state.pending
-            requestLayout()
+            contentDescription = if (liked) "取消点赞，${likes}个赞" else "点赞，${likes}个赞"
+            if (resize) requestLayout()
             invalidate()
         }
 
@@ -933,7 +934,7 @@ internal object CommentSectionUi {
             val label = countLabel()
             textPaint.typeface = Ds.body(bold = liked)
             val textW = if (label.isEmpty()) 0f else textPaint.measureText(label) + dpf(4f)
-            val desiredW = (dpf(22f) + textW + dpf(4f)).roundToInt().coerceAtLeast(activity.dp(34))
+            val desiredW = (dpf(30f) + textW).roundToInt().coerceAtLeast(activity.dp(40))
             val desiredH = activity.dp(26)
             setMeasuredDimension(
                 resolveSize(desiredW, widthMeasureSpec),
@@ -947,7 +948,7 @@ internal object CommentSectionUi {
             paint.strokeWidth = dpf(1.55f)
             paint.strokeCap = Paint.Cap.ROUND
             paint.strokeJoin = Paint.Join.ROUND
-            val cx = dpf(9f)
+            val cx = if (likes > 0L) dpf(13f) else width / 2f
             val cy = height / 2f
             paint.style = if (liked) Paint.Style.FILL_AND_STROKE else Paint.Style.STROKE
             val thumb = thumbPath.apply {
@@ -973,7 +974,7 @@ internal object CommentSectionUi {
                 textPaint.typeface = Ds.body(bold = liked)
                 val fm = textPaint.fontMetrics
                 val baseline = cy - (fm.ascent + fm.descent) * 0.5f
-                canvas.drawText(text, dpf(19.5f), baseline, textPaint)
+                canvas.drawText(text, dpf(24f), baseline, textPaint)
             }
         }
 
@@ -1012,8 +1013,10 @@ internal object CommentSectionUi {
             CommentLikes.toggle(operationKey, comment) { message ->
                 if (key == operationKey && isAttachedToWindow && !activity.isFinishing && !activity.isDestroyed) onFeedback(message)
             }
-            animate().scaleX(1.22f).scaleY(1.22f).setDuration(100)
-                .withEndAction { animate().scaleX(1f).scaleY(1f).setDuration(140).start() }.start()
+            if (!MotionTokens.isReduced(activity)) {
+                animate().scaleX(1.12f).scaleY(1.12f).setDuration(MotionTokens.pressMs)
+                    .withEndAction { animate().scaleX(1f).scaleY(1f).setDuration(MotionTokens.smallMs).start() }.start()
+            }
         }
     }
 
@@ -1084,7 +1087,7 @@ internal object CommentSectionUi {
             panel.addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(activity.dp(16), activity.dp(10), activity.dp(14), activity.dp(10))
+                setPadding(activity.dp(16), activity.dp(4), activity.dp(8), activity.dp(4))
                 addView(TextView(activity).apply {
                     text = "评论详情"
                     textSize = 15.5f
@@ -1092,13 +1095,11 @@ internal object CommentSectionUi {
                     setTextColor(COLOR_INK)
                 }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 addView(Ds.closeIcon(activity, COLOR_MUTED, strokeDp = 1.8f).apply {
-                    background = Ds.pill(activity, Ds.colors.surfaceRaised, Ds.colors.lineSoft, Ds.hairline(activity))
-                    setPadding(activity.dp(7), activity.dp(7), activity.dp(7), activity.dp(7))
                     isClickable = true
-                    contentDescription = "关闭"
+                    contentDescription = "关闭评论详情"
                     Ds.bindPressFeedback(this, 0.90f)
                     setOnClickListener { dismissWithAnim() }
-                }, LinearLayout.LayoutParams(activity.dp(30), activity.dp(30)))
+                }, LinearLayout.LayoutParams(activity.dp(40), activity.dp(40)))
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             panel.addView(View(activity).apply { setBackgroundColor(Ds.colors.lineSoft) },
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(activity)))
@@ -1828,8 +1829,10 @@ internal object CommentSectionUi {
         private const val RETRY_COOLDOWN_MS = 5_000L
         private const val MAX_RETRY_PER_URL = 2
         private val main = Handler(Looper.getMainLooper())
-        // 收紧表情并发为 2，避免抢占评论配图与视频带宽
-        private val pool = ThreadPoolExecutor(2, 2, 20L, TimeUnit.SECONDS, LinkedBlockingQueue(64)).apply {
+        private val diskPool = ThreadPoolExecutor(2, 2, 20L, TimeUnit.SECONDS, LinkedBlockingQueue(64)).apply {
+            allowCoreThreadTimeOut(true)
+        }
+        private val pool = ThreadPoolExecutor(3, 3, 20L, TimeUnit.SECONDS, LinkedBlockingQueue(32)).apply {
             allowCoreThreadTimeOut(true)
         }
         private val images = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
@@ -1890,59 +1893,77 @@ internal object CommentSectionUi {
                 targets[view] = Unit
                 return null
             }
-            pending[url] = WeakHashMap<TextView, Unit>().apply { put(view, Unit) }
+            enqueue(app, url, view)
+            return null
+        }
+
+        fun warm(context: Context, comments: List<VideoComment>) {
+            val urls = linkedSetOf<String>()
+            for (comment in comments.take(4)) {
+                urls.addAll(comment.emotes.values.take(6))
+                for (reply in comment.replies.take(2)) urls.addAll(reply.emotes.values.take(2))
+                if (urls.size >= 6) break
+            }
+            val now = SystemClock.uptimeMillis()
+            for (url in urls.take(6)) {
+                if (pending.size >= 8) break
+                if (url.isNotBlank() && images.get(url) == null && !pending.containsKey(url) &&
+                    (failures.get(url)?.retryAtMs ?: 0L) <= now && (retryAfter.get(url) ?: 0L) <= now) {
+                    enqueue(context.applicationContext, url, null)
+                }
+            }
+        }
+
+        private fun enqueue(app: Context, url: String, view: TextView?) {
+            pending[url] = WeakHashMap<TextView, Unit>().apply { if (view != null) put(view, Unit) }
             try {
-                pool.execute {
-                    val decoded = try {
-                        if (diskCache == null) synchronized(this) {
-                            if (diskCache == null) diskCache = EmoteDiskCache(File(app.cacheDir, "emote_cache"))
-                        }
-                        fetch(url)
-                    } catch (_: java.io.IOException) {
-                        null
-                    } catch (_: IllegalArgumentException) {
-                        null
-                    } catch (_: OutOfMemoryError) {
-                        null
+                diskPool.execute {
+                    if (diskCache == null) synchronized(this) {
+                        if (diskCache == null) diskCache = EmoteDiskCache(File(app.cacheDir, "emote_cache"))
                     }
-                    main.post {
-                        val targets = pending.remove(url) ?: return@post
-                        if (decoded == null) {
-                            val failure = nextEmoteFailure(failures.get(url), SystemClock.uptimeMillis())
-                            failures.put(url, failure)
-                            Log.w("YuiBiliEmote", "emote-decode-failed key=${url.hashCode()} tries=${failure.attempts}")
-                            if (failure.attempts < MAX_RETRY_PER_URL) {
-                                targets.keys.forEach { tv ->
-                                    if (!usesUrl(tv, url)) return@forEach
-                                    if (tv.isAttachedToWindow && isNearViewport(tv)) {
-                                        scheduleRetryAfterCooldown(url, tv, RETRY_COOLDOWN_MS + 50L)
-                                    } else {
-                                        ensureAttachReload(tv)
-                                    }
-                                }
-                            }
-                        } else {
-                            images.put(url, decoded)
-                            retryAfter.remove(url)
-                            failures.remove(url)
-                            cancelScheduledRetry(url)
-                            targets.keys.forEach { tv ->
-                                if (!usesUrl(tv, url)) return@forEach
-                                if (tv.isAttachedToWindow) {
-                                    scheduleCoalescedRefresh(tv)
-                                } else {
-                                    ensureAttachReload(tv)
-                                }
-                            }
-                        }
+                    val cached = safeFetch(url, true)
+                    if (cached != null) complete(url, cached) else try {
+                        pool.execute { complete(url, safeFetch(url, false)) }
+                    } catch (_: RejectedExecutionException) {
+                        main.post { retryQueued(url) }
                     }
                 }
             } catch (_: RejectedExecutionException) {
-                pending.remove(url)
-                retryAfter.put(url, SystemClock.uptimeMillis() + 200L)
-                scheduleRetryAfterCooldown(url, view, 250L)
+                retryQueued(url)
             }
-            return null
+        }
+
+        private fun retryQueued(url: String) {
+            val targets = pending.remove(url) ?: return
+            retryAfter.put(url, SystemClock.uptimeMillis() + 200L)
+            targets.keys.forEach { scheduleRetryAfterCooldown(url, it, 250L) }
+        }
+
+        private fun complete(url: String, decoded: Bitmap?) {
+            main.post {
+                val targets = pending.remove(url) ?: return@post
+                if (decoded == null) {
+                    if (targets.isEmpty()) return@post
+                    val failure = nextEmoteFailure(failures.get(url), SystemClock.uptimeMillis())
+                    failures.put(url, failure)
+                    Log.w("YuiBiliEmote", "emote-decode-failed key=${url.hashCode()} tries=${failure.attempts}")
+                    if (failure.attempts >= MAX_RETRY_PER_URL) return@post
+                } else {
+                    images.put(url, decoded)
+                    retryAfter.remove(url)
+                    failures.remove(url)
+                    cancelScheduledRetry(url)
+                }
+                targets.keys.forEach { tv ->
+                    if (!usesUrl(tv, url)) return@forEach
+                    when {
+                        !tv.isAttachedToWindow -> ensureAttachReload(tv)
+                        decoded != null -> scheduleCoalescedRefresh(tv)
+                        isNearViewport(tv) -> scheduleRetryAfterCooldown(url, tv, RETRY_COOLDOWN_MS + 50L)
+                        else -> ensureAttachReload(tv)
+                    }
+                }
+            }
         }
 
         private fun scheduleCoalescedRefresh(tv: TextView) {
@@ -2044,16 +2065,27 @@ internal object CommentSectionUi {
             }
         }
 
-        private fun fetch(url: String): Bitmap? {
+        private fun safeFetch(url: String, diskOnly: Boolean): Bitmap? = try {
+            fetch(url, diskOnly)
+        } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
+            null
+        }
+
+        private fun fetch(url: String, diskOnly: Boolean): Bitmap? {
             for (address in buildEmoteCandidates(url)) {
                 val disk = diskCache
                 val name = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(address.toByteArray()).joinToString("") { "%02x".format(it) } + ".img"
-                val cached = runCatching { disk?.read(name, MAX_BYTES) }.getOrNull()
-                val bytes = if (cached != null) cached else {
+                val bytes = if (diskOnly) {
+                    runCatching { disk?.read(name, MAX_BYTES) }.getOrNull() ?: continue
+                } else {
                     val request = BiliHttp.request(address).header("Accept", "image/*").build()
                     val loaded = try {
-                        BiliHttp.mediaClient.newCall(request).execute().use { response ->
+                        val call = BiliHttp.mediaClient.newCall(request)
+                        call.timeout().timeout(5, TimeUnit.SECONDS)
+                        call.execute().use { response ->
                             val body = response.body ?: return@use null
                             if (!response.isSuccessful || body.contentLength() > MAX_BYTES) return@use null
                             val source = body.source()
@@ -2064,12 +2096,14 @@ internal object CommentSectionUi {
                         null
                     }
                     if (loaded == null || loaded.isEmpty()) continue
-                    runCatching { disk?.write(name, loaded) }
                     loaded
                 }
                 val bitmap = decodeBytes(bytes)
-                if (bitmap != null) return bitmap
-                runCatching { disk?.discard(name) }
+                if (bitmap != null) {
+                    if (!diskOnly) runCatching { disk?.write(name, bytes) }
+                    return bitmap
+                }
+                if (diskOnly) runCatching { disk?.discard(name) }
             }
             return null
         }

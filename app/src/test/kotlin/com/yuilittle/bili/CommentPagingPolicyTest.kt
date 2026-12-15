@@ -6,6 +6,19 @@ import java.net.URLDecoder
 import java.security.MessageDigest
 
 class CommentPagingPolicyTest {
+    @Test fun completeFirstPageWinsOverSpuriousOffset() {
+        for (count in 1..2) {
+            val decision = decideCommentCursor(CommentPageCursor("next", false, count, count.toLong()))
+            assertEquals(CommentCursorDecision(null, false), decision)
+        }
+    }
+
+    @Test fun shortPageWithMoreOrUnknownTotalStillAdvances() {
+        for (total in listOf(3L, null)) {
+            assertTrue(decideCommentCursor(CommentPageCursor("next", false, 2, total)).hasMore)
+        }
+    }
+
     @Test fun paginationOffsetUsesJsonEscaping() {
         assertEquals("{\"offset\":\"\"}", encodeCommentOffsetJson(null))
         assertEquals("{\"offset\":\"a\\\"b\\\\c\\n\\u0001\"}", encodeCommentOffsetJson("a\"b\\c\n\u0001"))

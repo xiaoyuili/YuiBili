@@ -1,96 +1,141 @@
 package com.yuilittle.bili
 
 import android.app.Activity
-import android.content.Context
-import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.widget.OverScroller
 import android.widget.LinearLayout
 import android.widget.ScrollView
 
-/**
- * 平板端双列真瀑布流动态容器：
- * 左右两列各自垂直堆叠，每次增量追加按两列估算高度自动放进较短的一列，
- * 彻底消除图文高卡旁边短视频卡底部留白的大块空洞。
- * 支持滚动位置回调（用于回顶按钮）与接近底部自动触发分页加载。
- */
+/** 双列瀑布流。每列只挂载连续的一段卡片，首尾用 padding 保持滚动范围。 */
 internal class SpaceMasonryDynamicView(
     private val activity: Activity,
-    private val horizontalPaddingDp: Int = 16,
-    private val columnGapDp: Int = 12,
-    private val cardBottomGapDp: Int = 12
+    horizontalPaddingDp: Int = Ds.Space.md,
+    columnGapDp: Int = Ds.Space.sm,
+    cardBottomGapDp: Int = Ds.Space.sm
 ) : ScrollView(activity) {
-
-    var onScrollYChanged: ((scrollY: Int) -> Unit)? = null
+    var onScrollYChanged: ((Int) -> Unit)? = null
     var onNearBottom: (() -> Unit)? = null
+    var onRebuildNeeded: (() -> Unit)? = null
 
-    private val rootContainer: LinearLayout
-    private val columnsRow: LinearLayout
-    private val leftCol: LinearLayout
-    private val rightCol: LinearLayout
-    private val footerHost: LinearLayout
-
-    private var renderedCount = 0
-    private var leftEstHeight = 0
-    private var rightEstHeight = 0
-    private var lastHighlight = ""
-    private var nearBottomDispatchedCount = -1
+    private val forwardFling = OverScroller(activity)
+    private val gap = dp(columnGapDp)
+    private val bottomGap = dp(cardBottomGapDp)
+    private val leftLane = Lane()
+    private val rightLane = Lane()
+    private val footerHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private var items: List<SpaceDynamic> = emptyList()
+    private var highlight = ""
+    private lateinit var openDetail: (SpaceDynamic) -> Unit
+    private lateinit var openVideo: (String?, Long?) -> Unit
+    private lateinit var feedback: (String) -> Unit
+    private var cardWidth = 0
+    private var placed = 0
+    private var dispatched = -1
+    private var scheduled = false
+    private var resizing = false
 
     init {
         isVerticalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_NEVER
         clipToPadding = false
-        val hPad = activity.dp(horizontalPaddingDp)
-        setPadding(hPad, activity.dp(10), hPad, activity.dp(24))
-
-        rootContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        columnsRow = LinearLayout(activity).apply {
+        val pad = dp(horizontalPaddingDp)
+        setPadding(pad, dp(Ds.Space.sm), pad, dp(Ds.Space.lg))
+        val content = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
+            isBaselineAligned = false
+            addView(leftLane.column, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = gap })
+            addView(rightLane.column, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        leftCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        rightCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        columnsRow.addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            rightMargin = activity.dp(columnGapDp)
-        })
-        columnsRow.addView(rightCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        rootContainer.addView(columnsRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-
-        footerHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        rootContainer.addView(footerHost, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        addView(rootContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        content.addView(row, LinearLayout.LayoutParams(-1, -2))
+        content.addView(footerHost, LinearLayout.LayoutParams(-1, -2))
+        addView(content, LayoutParams(-1, -2))
     }
 
     fun setFooter(footer: View) {
         footerHost.removeAllViews()
-        footerHost.addView(footer, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        footerHost.addView(footer, LinearLayout.LayoutParams(-1, -2))
     }
 
-    fun clearAll() {
-        clearColumnImages(leftCol)
-        clearColumnImages(rightCol)
-        leftCol.removeAllViews()
-        rightCol.removeAllViews()
-        renderedCount = 0
-        leftEstHeight = 0
-        rightEstHeight = 0
-        nearBottomDispatchedCount = -1
-        scrollTo(0, 0)
+    private inner class Lane {
+        val column = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        private val indices = ArrayList<Int>()
+        private val offsets = arrayListOf(0)
+        private var first = 0
+        private val end get() = first + column.childCount
+        val extent get() = offsets.last()
+        private val top get() = offsets[first]
+        private val bottom get() = offsets[end]
+
+        fun reset() {
+            while (column.childCount > 0) discard(column.childCount - 1)
+            first = 0
+            indices.clear()
+            offsets.clear()
+            offsets.add(0)
+            syncPadding()
+        }
+
+        private fun discard(index: Int) {
+            val card = column.getChildAt(index)
+            column.removeViewAt(index)
+            SpaceDynamicCardUi.clearImages(card)
+        }
+
+        fun trim(from: Int, to: Int, anchor: Int) {
+            while (column.childCount > 0 && offsets[first + 1] <= from) {
+                discard(0)
+                first++
+            }
+            while (column.childCount > 0 && offsets[end - 1] >= to) discard(column.childCount - 1)
+            if (column.childCount == 0) {
+                val index = offsets.binarySearch(anchor)
+                first = if (index >= 0) index else (-index - 2).coerceAtLeast(0)
+            }
+            syncPadding()
+        }
+
+        private fun syncPadding() {
+            val tail = extent - bottom
+            if (column.paddingTop != top || column.paddingBottom != tail) {
+                column.setPadding(0, top, 0, tail)
+            }
+        }
+
+        fun needsAbove(from: Int) = first > 0 && top > from
+        fun needsBelow(to: Int) = end < indices.size && bottom < to
+
+        fun restore(above: Boolean) {
+            if (above) first--
+            val pos = if (above) first else end
+            mount(indices[pos], if (above) 0 else column.childCount, offsets[pos + 1] - offsets[pos])
+            syncPadding()
+        }
+
+        fun append(index: Int) {
+            val size = mount(index, column.childCount, 0)
+            indices.add(index)
+            offsets.add(extent + size)
+        }
+
+        private fun mount(index: Int, at: Int, knownSize: Int): Int {
+            val card = SpaceDynamicCardUi.createCard(
+                activity, items[index], highlight, cardWidth, true, openDetail, openVideo, feedback
+            )
+            // 同一列宽下卡片高度固定。图片到达时不让 drawable 的原始尺寸改变列高。
+            if (knownSize == 0) {
+                card.measure(MeasureSpec.makeMeasureSpec(cardWidth, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            }
+            val size = if (knownSize == 0) card.measuredHeight + bottomGap else knownSize
+            column.addView(card, at, LinearLayout.LayoutParams(cardWidth, size - bottomGap).apply {
+                bottomMargin = bottomGap
+            })
+            return size
+        }
     }
 
-    /**
-     * 同步动态列表到双列瀑布流：
-     * - 增量加载时只追加新增卡片（不重建已有视图、不跳滚动位置）；
-     * - 刷新/清空/关键词变化时重置两列。
-     */
     fun syncItems(
         items: List<SpaceDynamic>,
         highlightKeyword: String = "",
@@ -99,88 +144,146 @@ internal class SpaceMasonryDynamicView(
         onOpenVideo: (bvid: String?, aid: Long?) -> Unit,
         onFeedback: (String) -> Unit
     ) {
-        if (forceRebuild || items.size < renderedCount || highlightKeyword != lastHighlight) {
-            clearAll()
-        }
-        lastHighlight = highlightKeyword
-        if (items.isEmpty()) return
-
-        val screenW = resources.displayMetrics.widthPixels
-        val cardW = ((screenW - activity.dp(horizontalPaddingDp * 2 + columnGapDp)) / 2)
-            .coerceAtLeast(activity.dp(240))
-        val bottomGap = activity.dp(cardBottomGapDp)
-
-        for (i in renderedCount until items.size) {
-            val item = items[i]
-            val card = SpaceDynamicCardUi.createCard(
-                activity = activity,
-                item = item,
-                highlightKeyword = highlightKeyword,
-                cardWidthPx = cardW,
-                cardMode = true,
-                onOpenDetail = onOpenDetail,
-                onOpenVideo = onOpenVideo,
-                onFeedback = onFeedback
-            )
-            // 使用真实已测量列高优先，未完成首帧布局时回退估算高度，确保左右列紧紧接上
-            val lHeight = if (leftCol.height > 0 && rightCol.height > 0) leftCol.height else leftEstHeight
-            val rHeight = if (leftCol.height > 0 && rightCol.height > 0) rightCol.height else rightEstHeight
-            val targetLeft = lHeight <= rHeight
-            val col = if (targetLeft) leftCol else rightCol
-            col.addView(card, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = bottomGap })
-
-            val est = estimateCardHeightPx(item, cardW)
-            if (targetLeft) leftEstHeight += est else rightEstHeight += est
-        }
-        renderedCount = items.size
+        if (forceRebuild || items.size < placed || highlightKeyword != highlight) resetWindow()
+        this.items = items
+        highlight = highlightKeyword
+        openDetail = onOpenDetail
+        openVideo = onOpenVideo
+        feedback = onFeedback
+        schedule()
     }
 
-    private fun estimateCardHeightPx(item: SpaceDynamic, cardW: Int): Int {
-        var h = activity.dp(92) // 头部 + 底部统计 + 内边距
-        if (!item.title.isNullOrBlank()) h += activity.dp(34)
-        if (item.text.isNotBlank()) {
-            val charsPerLine = (cardW / activity.dp(15).coerceAtLeast(1)).coerceAtLeast(16)
-            val lines = ((item.text.length + charsPerLine - 1) / charsPerLine).coerceIn(1, 5)
-            h += lines * activity.dp(22) + activity.dp(10)
+    private fun resetWindow() {
+        forwardFling.forceFinished(true)
+        removeCallbacks(frame)
+        scheduled = false
+        placed = 0
+        dispatched = -1
+        leftLane.reset()
+        rightLane.reset()
+        scrollTo(0, 0)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0) return
+        val next = (w - paddingLeft - paddingRight - gap) / 2
+        if (next != cardWidth) {
+            cardWidth = next
+            removeCallbacks(rebuild)
+            resizing = placed > 0
+            if (resizing) postDelayed(rebuild, 160L)
         }
-        when (item.kind) {
-            DynamicKind.IMAGE -> {
-                val n = item.images.size
-                h += when {
-                    n <= 0 -> 0
-                    n == 1 -> activity.dp(220)
-                    n <= 4 -> activity.dp(260)
-                    else -> activity.dp(320)
-                }
-            }
-            DynamicKind.VIDEO -> {
-                val pure = item.text.isBlank() && item.title.isNullOrBlank() && item.images.isEmpty()
-                h += if (pure) (cardW * 9f / 16f).toInt() + activity.dp(46) else activity.dp(96)
-            }
-            else -> h += activity.dp(48)
+        schedule()
+    }
+
+    private val rebuild = Runnable {
+        resizing = false
+        val callback = onRebuildNeeded
+        if (callback != null) callback() else {
+            resetWindow()
+            schedule()
         }
-        return h + activity.dp(cardBottomGapDp)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (resizing) post(rebuild) else schedule()
+    }
+
+    override fun onDetachedFromWindow() {
+        forwardFling.forceFinished(true)
+        removeCallbacks(frame)
+        removeCallbacks(rebuild)
+        scheduled = false
+        super.onDetachedFromWindow()
     }
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
         onScrollYChanged?.invoke(t)
-        val contentH = rootContainer.height
-        val viewH = height
-        if (renderedCount > 0 && contentH > viewH && t + viewH >= contentH - activity.dp(360)) {
-            if (nearBottomDispatchedCount != renderedCount) {
-                nearBottomDispatchedCount = renderedCount
-                onNearBottom?.invoke()
+        schedule()
+    }
+
+    override fun fling(velocityY: Int) {
+        if (velocityY <= 0) {
+            forwardFling.forceFinished(true)
+            super.fling(velocityY)
+            return
+        }
+        // 分页会在惯性滚动中延长内容。固定松手时的下界会让系统回弹到旧页底。
+        forwardFling.fling(0, scrollY, 0, velocityY, 0, 0, 0, Int.MAX_VALUE)
+        postInvalidateOnAnimation()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) forwardFling.forceFinished(true)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    fun returnToTop() {
+        forwardFling.forceFinished(true)
+        smoothScrollTo(0, 0)
+    }
+
+    override fun computeScroll() {
+        if (!forwardFling.computeScrollOffset()) {
+            super.computeScroll()
+            return
+        }
+        val target = forwardFling.currY
+        scrollTo(0, target)
+        if (scrollY < target) forwardFling.forceFinished(true)
+        if (!forwardFling.isFinished) postInvalidateOnAnimation()
+    }
+
+    private fun schedule() {
+        if (scheduled || resizing || !isAttachedToWindow || items.isEmpty() || cardWidth <= 0 || height <= 0) return
+        scheduled = true
+        postOnAnimation(frame)
+    }
+
+    private val frame = Runnable {
+        scheduled = false
+        if (!resizing && isAttachedToWindow && height > 0 && cardWidth > 0 && items.isNotEmpty()) fillWindow()
+    }
+
+    private fun fillWindow() {
+        val start = System.nanoTime()
+        val y = (scrollY - paddingTop).coerceAtLeast(0)
+        val bottom = scrollY + height - paddingTop
+        val ahead = bottom + height + height / 2
+        // 卸载边界比预建边界宽半屏，避免在同一位置反复建卡。
+        leftLane.trim(y - height * 2, bottom + height * 2, y)
+        rightLane.trim(y - height * 2, bottom + height * 2, y)
+        for (i in 0 until 2) {
+            if (!fillOne(y, bottom) && !fillOne(y - height, ahead)) break
+            if (i == 1 || System.nanoTime() - start >= 3_000_000L) {
+                schedule()
+                break
             }
+        }
+        if (placed == items.size && dispatched != placed &&
+            maxOf(leftLane.extent, rightLane.extent) <= ahead &&
+            (scrollY > 0 || maxOf(leftLane.extent, rightLane.extent) <= bottom)) {
+            dispatched = placed
+            onNearBottom?.invoke()
         }
     }
 
-    private fun clearColumnImages(col: LinearLayout) {
-        for (i in 0 until col.childCount) {
-            SpaceDynamicCardUi.clearImages(col.getChildAt(i))
+    private fun fillOne(from: Int, to: Int): Boolean {
+        val shorter = if (leftLane.extent <= rightLane.extent) leftLane else rightLane
+        when {
+            leftLane.needsBelow(to) -> leftLane.restore(false)
+            rightLane.needsBelow(to) -> rightLane.restore(false)
+            leftLane.needsAbove(from) -> leftLane.restore(true)
+            rightLane.needsAbove(from) -> rightLane.restore(true)
+            placed < items.size && shorter.extent < to -> {
+                shorter.append(placed)
+                placed++
+            }
+            else -> return false
         }
+        return true
     }
 }

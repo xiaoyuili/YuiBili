@@ -3127,6 +3127,7 @@ class VideoDetailActivity : Activity() {
             CoverLoader.load(avatar, item.ownerAvatar + "@52w_52h_1c.webp")
         }
         upRow.addView(avatar, LinearLayout.LayoutParams(dp(36), dp(36)))
+        AvatarVerification.bindProfile(avatar, item.ownerMid)
         val upText = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
