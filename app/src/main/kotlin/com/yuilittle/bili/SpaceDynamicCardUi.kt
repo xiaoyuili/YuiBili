@@ -115,7 +115,7 @@ internal object SpaceDynamicCardUi {
         val h = img.height ?: 0
         val aspect = if (w > 0 && h > 0) h.toFloat() / w.toFloat() else 0.75f
         val suffix = when {
-            aspect >= 1.5f -> "@720w.webp"
+            aspect > 1f || w <= 0 || h <= 0 -> "@720w.webp"
             aspect <= 0.6f -> "@800w.webp"
             else -> "@720w_720h.webp"
         }
@@ -151,8 +151,10 @@ internal object SpaceDynamicCardUi {
         cardMode: Boolean = false,
         onOpenDetail: ((SpaceDynamic) -> Unit)? = null,
         onOpenVideo: (bvid: String?, aid: Long?) -> Unit,
-        onFeedback: ((String) -> Unit)? = null
+        onFeedback: ((String) -> Unit)? = null,
+        following: Boolean = false
     ): LinearLayout {
+        val compact = following && LayoutMode.isTablet
         val c = Ds.colors
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -187,7 +189,7 @@ internal object SpaceDynamicCardUi {
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(activity.dp(12), activity.dp(11), activity.dp(12), activity.dp(11))
+            setPadding(activity.dp(12), activity.dp(if (compact) 9 else 11), activity.dp(12), activity.dp(if (following) 2 else 11))
             if (supportsDetail || item.kind == DynamicKind.VIDEO) {
                 isClickable = true
                 setOnClickListener { openDetailAction() }
@@ -209,7 +211,8 @@ internal object SpaceDynamicCardUi {
             CoverLoader.load(avatar, faceUrl, cropThumb = false, thumbEdge = 128, animate = false)
         }
         AvatarVerification.bind(avatar, item.authorMid, item.authorVerificationType)
-        headerRow.addView(avatar, LinearLayout.LayoutParams(activity.dp(34), activity.dp(34)))
+        val avatarSize = activity.dp(if (compact) 28 else if (following) 32 else 34)
+        headerRow.addView(avatar, LinearLayout.LayoutParams(avatarSize, avatarSize))
 
         val authorMeta = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -224,13 +227,18 @@ internal object SpaceDynamicCardUi {
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
         })
-        val timeText = formatDynamicTime(item.pubTs, item.pubTime)
-        val kindTag = when (item.kind) {
+        val timeText = formatDynamicTime(item.pubTs, item.pubTime, precise = following)
+        item.authorMid?.takeIf { it > 0 }?.let { mid ->
+            headerRow.setOnClickListener {
+                SpaceActivity.open(activity, mid, item.authorName.orEmpty(), item.authorFace.orEmpty(), item.authorVerificationType)
+            }
+        }
+        val kindTag = if (item.original != null) "转发了动态" else when (item.kind) {
             DynamicKind.VIDEO -> if (isPureVideo) "投稿了视频" else "发布了动态"
             else -> ""
         }
         val subtitleLine = listOf(timeText, kindTag).filter { it.isNotBlank() }.joinToString(" · ")
-        if (subtitleLine.isNotEmpty()) {
+        if (!following && subtitleLine.isNotEmpty()) {
             authorMeta.addView(TextView(activity).apply {
                 text = subtitleLine
                 textSize = 11.5f
@@ -246,7 +254,14 @@ internal object SpaceDynamicCardUi {
         }
         headerRow.addView(authorMeta, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        if (item.isPinned) {
+        if (following && kindTag.isNotEmpty()) {
+            headerRow.addView(TextView(activity).apply {
+                text = kindTag
+                textSize = 11.5f
+                setTextColor(c.subtle)
+                maxLines = 1
+            })
+        } else if (!following && item.isPinned) {
             headerRow.addView(TextView(activity).apply {
                 text = "置顶"
                 textSize = 10.5f
@@ -291,7 +306,7 @@ internal object SpaceDynamicCardUi {
                 rawText = item.text,
                 richNodes = item.richNodes,
                 highlightKeyword = highlightKeyword,
-                maxCollapsedLines = MAX_TEXT_LINES,
+                maxCollapsedLines = if (compact) 3 else MAX_TEXT_LINES,
                 textSizeSp = 14.5f,
                 textColor = COLOR_INK,
                 topMarginDp = 10,
@@ -301,12 +316,13 @@ internal object SpaceDynamicCardUi {
             )
         }
 
-        // 3. 主体区
-        when (item.kind) {
+        if (item.original != null) {
+            addOriginal(activity, body, item.original, effectiveContentW, compact)
+        } else when (item.kind) {
             DynamicKind.TEXT -> Unit
             DynamicKind.IMAGE -> {
                 if (item.images.isNotEmpty()) {
-                    addImageGrid(activity, body, item.images, topMarginDp = 10, contentWidthPx = effectiveContentW, onFeedback = { msg ->
+                    addImageGrid(activity, body, item.images, topMarginDp = 10, contentWidthPx = effectiveContentW, compact = compact, onFeedback = { msg ->
                         onFeedback?.invoke(msg)
                     })
                 }
@@ -341,8 +357,55 @@ internal object SpaceDynamicCardUi {
             }
         }
 
-        // 4. 底部轻量统计行（彻底去除转发，仅保留评论与赞；支持的动态点底部评论区直接进入独立动态详情页）
-        addStatsRow(activity, body, item.stats, supportsDetail, openDetailAction)
+        if (following) {
+            val footer = LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                isBaselineAligned = false
+                minimumHeight = activity.dp(if (compact) 34 else 40)
+                setOnClickListener { openDetailAction() }
+            }
+            val iconSize = activity.dp(if (compact) 18 else 20)
+            val footerSp = 12.5f
+            val time = TextView(activity).apply {
+                text = timeText
+                textSize = footerSp
+                typeface = Ds.body()
+                setTextColor(c.muted)
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.START
+            }
+            val counts = LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                isBaselineAligned = false
+            }
+            for ((glyph, value) in listOf(StatGlyph.LIKE to item.stats.like, StatGlyph.COMMENT to item.stats.comment)) {
+                counts.addView(StatIconView(activity, glyph), LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                    if (glyph == StatGlyph.COMMENT) marginStart = activity.dp(if (compact) 12 else 18)
+                    marginEnd = activity.dp(4)
+                })
+                counts.addView(TextView(activity).apply {
+                    text = BiliSpaceApi.formatNullableCount(value)
+                    textSize = footerSp
+                    typeface = Ds.body()
+                    setTextColor(c.muted)
+                    includeFontPadding = false
+                    maxLines = 1
+                })
+            }
+            footer.contentDescription = "$timeText，点赞 ${BiliSpaceApi.formatNullableCount(item.stats.like)}，评论 ${BiliSpaceApi.formatNullableCount(item.stats.comment)}"
+            counts.measure(0, 0)
+            if (time.paint.measureText(timeText) + counts.measuredWidth + activity.dp(8) > effectiveContentW) {
+                footer.orientation = LinearLayout.VERTICAL
+                footer.setPadding(0, activity.dp(6), 0, activity.dp(4))
+                footer.addView(time, LinearLayout.LayoutParams(-1, -2))
+                footer.addView(counts, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END })
+            } else {
+                footer.addView(time, LinearLayout.LayoutParams(0, -2, 1f))
+                footer.addView(counts, LinearLayout.LayoutParams(-2, -2))
+            }
+            body.addView(footer, LinearLayout.LayoutParams(-1, -2))
+        } else addStatsRow(activity, body, item.stats, supportsDetail, openDetailAction)
 
         card.addView(body, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -359,6 +422,46 @@ internal object SpaceDynamicCardUi {
         }
 
         return card
+    }
+
+    fun addOriginal(activity: Activity, parent: LinearLayout, original: SpaceDynamic, widthPx: Int, compact: Boolean = false) {
+        val inset = activity.dp(if (compact) 8 else 12)
+        val width = (widthPx - 2 * inset).coerceAtLeast(activity.dp(160))
+        val quote = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ds.card(activity, Ds.colors.bg, Ds.colors.lineSoft, Ds.Radius.control)
+            setPadding(inset, inset, inset, inset)
+        }
+        parent.addView(quote, LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(10) })
+        val open = {
+            val v = original.video
+            if (v != null) VideoDetailActivity.open(activity, v.bvid.orEmpty(), v.aid ?: 0L)
+            else if (original.visible) SpaceDynamicDetailActivity.open(activity, original)
+        }
+        quote.setOnClickListener { open() }
+        quote.addView(TextView(activity).apply {
+            text = original.authorName?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "原动态"
+            textSize = 13.5f
+            typeface = Ds.body(true)
+            setTextColor(Ds.colors.cold)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            original.authorMid?.takeIf { it > 0 }?.let { mid ->
+                setOnClickListener { SpaceActivity.open(activity, mid, original.authorName.orEmpty(), original.authorFace.orEmpty(), original.authorVerificationType) }
+            }
+        })
+        val caption = listOfNotNull(original.title?.takeIf { original.video == null }, original.text)
+            .filter { it.isNotBlank() }.joinToString("\n")
+        if (caption.isNotBlank()) addBodyTextWithDetailJump(activity, quote, caption,
+            if (caption == original.text) original.richNodes else emptyList(), "", if (compact) 2 else 4, 14f, Ds.colors.text, 6, true, open)
+        if (original.images.isNotEmpty()) addImageGrid(activity, quote, original.images, 8, width, compact) {
+            android.widget.Toast.makeText(activity, it, android.widget.Toast.LENGTH_SHORT).show()
+        }
+        original.video?.let { video ->
+            addLargeVideoCard(activity, quote, video, "", 8, width) { bv, aid ->
+                VideoDetailActivity.open(activity, bv.orEmpty(), aid ?: 0L)
+            }
+        }
     }
 
     private fun addBodyTextWithDetailJump(
@@ -394,7 +497,7 @@ internal object SpaceDynamicCardUi {
             maxLines = maxCollapsedLines
             ellipsize = TextUtils.TruncateAt.END
             setText(
-                buildDynamicSpannable(rawText, richNodes, highlightKeyword, activity.dp(17)),
+                buildDynamicSpannable(rawText, richNodes, highlightKeyword, dynamicEmoteSize(this)),
                 TextView.BufferType.SPANNABLE
             )
             attachSpaceEmoteSpans(this)
@@ -443,12 +546,15 @@ internal object SpaceDynamicCardUi {
         images: List<SpaceImage>,
         topMarginDp: Int,
         contentWidthPx: Int = 0,
+        compact: Boolean = false,
         onFeedback: (String) -> Unit
     ) {
-        val urls = images.map { it.url }.filter { it.isNotBlank() }
-        if (urls.isEmpty()) return
-        val shown = images.take(9)
-        val extraCount = (images.size - 9).coerceAtLeast(0)
+        val pictures = images.filter { it.url.isNotBlank() }
+        if (pictures.isEmpty()) return
+        val urls = pictures.map { it.url }
+        val hasPortrait = pictures.any { (it.width ?: 0) > 0 && (it.height ?: 0) > (it.width ?: 0) }
+        val shown = pictures.take(if (hasPortrait) 1 else if (compact) 3 else 9)
+        val extraCount = pictures.size - shown.size
         val gap = activity.dp(6)
         val contentWidth = if (contentWidthPx > 0) {
             contentWidthPx
@@ -465,13 +571,14 @@ internal object SpaceDynamicCardUi {
             val targetW: Int
             val targetH: Int
             when {
-                isLong -> {
-                    targetW = (contentWidth * 0.54f).toInt().coerceAtLeast(activity.dp(150))
-                    targetH = activity.dp(248)
+                hasPortrait || iw <= 0 || ih <= 0 -> {
+                    val limit = activity.dp(if (compact) 248 else 380)
+                    targetH = (contentWidth * ratio).toInt().coerceIn(1, limit)
+                    targetW = (targetH / ratio).toInt().coerceIn(minOf(contentWidth, activity.dp(72)), contentWidth)
                 }
-                ratio > 1.15f -> {
-                    targetW = (contentWidth * 0.64f).toInt().coerceAtLeast(activity.dp(160))
-                    targetH = (targetW * ratio.coerceAtMost(1.38f)).toInt().coerceAtMost(activity.dp(290))
+                compact -> {
+                    targetW = contentWidth
+                    targetH = (contentWidth * ratio.coerceIn(0.46f, 0.75f)).toInt().coerceAtMost(activity.dp(164))
                 }
                 else -> {
                     targetW = contentWidth
@@ -486,7 +593,7 @@ internal object SpaceDynamicCardUi {
                 Ds.bindPressFeedback(this, 0.985f)
             }
             val iv = ImageView(activity).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
+                scaleType = if (hasPortrait || iw <= 0 || ih <= 0) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(COLOR_COVER)
             }
             CoverLoader.load(iv, buildDynamicImageThumbUrl(img, singleMode = true), cropThumb = false, animate = false)
@@ -494,9 +601,9 @@ internal object SpaceDynamicCardUi {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 targetH
             ))
-            if (isLong) {
+            if (isLong || extraCount > 0) {
                 container.addView(TextView(activity).apply {
-                    text = "长图"
+                    text = if (extraCount > 0) "1/${urls.size}" else "长图"
                     textSize = 10f
                     typeface = Ds.body(bold = true)
                     setTextColor(0xFFFFFFFF.toInt())
@@ -515,7 +622,10 @@ internal object SpaceDynamicCardUi {
             parent.addView(container, LinearLayout.LayoutParams(
                 targetW,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = activity.dp(topMarginDp) })
+            ).apply {
+                topMargin = activity.dp(topMarginDp)
+                if (hasPortrait) gravity = Gravity.CENTER_HORIZONTAL
+            })
             return
         }
 
@@ -921,13 +1031,13 @@ internal object SpaceDynamicCardUi {
         return Regex("BV[0-9A-Za-z]{10}").find(url)?.value
     }
 
-    internal fun formatDynamicTime(pubTs: Long?, rawPubTime: String?): String {
+    internal fun formatDynamicTime(pubTs: Long?, rawPubTime: String?, precise: Boolean = false): String {
         if (pubTs == null || pubTs <= 0L) return rawPubTime?.trim().orEmpty()
         val nowMs = System.currentTimeMillis()
         val pubMs = pubTs * 1000L
         val diffMs = nowMs - pubMs
-        if (diffMs in 0L until 60_000L) return "刚刚"
-        if (diffMs in 60_000L until 3_600_000L) return "${diffMs / 60_000L}分钟前"
+        if (!precise && diffMs in 0L until 60_000L) return "刚刚"
+        if (!precise && diffMs in 60_000L until 3_600_000L) return "${diffMs / 60_000L}分钟前"
 
         val nowCal = Calendar.getInstance()
         val pubCal = Calendar.getInstance().apply { timeInMillis = pubMs }
@@ -937,11 +1047,8 @@ internal object SpaceDynamicCardUi {
             return "今天 " + SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(pubMs))
         }
         val sameYear = nowCal.get(Calendar.YEAR) == pubCal.get(Calendar.YEAR)
-        return if (sameYear) {
-            SimpleDateFormat("MM-dd", Locale.CHINA).format(Date(pubMs))
-        } else {
-            SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(Date(pubMs))
-        }
+        val date = if (sameYear) "MM-dd" else "yyyy-MM-dd"
+        return SimpleDateFormat(if (precise) "$date HH:mm" else date, Locale.CHINA).format(Date(pubMs))
     }
 
     internal fun applyKeywordHighlight(text: String, keyword: String): CharSequence {
@@ -1038,6 +1145,14 @@ internal object SpaceDynamicCardUi {
 
     private fun Context.dp(value: Float): Float = value * resources.displayMetrics.density
 
+    internal fun dynamicEmoteSize(view: TextView): Int = maxOf(view.dp(24), (view.textSize * 1.7f + 0.5f).toInt())
+
+    internal fun measureDynamicEmote(paint: Paint, size: Int, fm: Paint.FontMetricsInt) {
+        paint.getFontMetricsInt(fm)
+        fm.ascent = minOf(fm.ascent, fm.descent - size)
+        fm.top = minOf(fm.top, fm.ascent)
+    }
+
     private class SpaceEmoteSpan(
         private val url: String,
         private val sizePx: Int
@@ -1052,14 +1167,7 @@ internal object SpaceDynamicCardUi {
         }
 
         override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
-            if (fm != null) {
-                val lineH = fm.descent - fm.ascent
-                if (sizePx > lineH) {
-                    val extra = sizePx - lineH
-                    fm.ascent -= extra / 2
-                    fm.descent += extra - extra / 2
-                }
-            }
+            if (fm != null) measureDynamicEmote(paint, sizePx, fm)
             return sizePx
         }
 
@@ -1075,7 +1183,7 @@ internal object SpaceDynamicCardUi {
             paint: Paint
         ) {
             val bitmap = SpaceEmotes.bitmap(url, host?.get()) ?: return
-            val yTop = (top + bottom - sizePx) / 2f
+            val yTop = y + paint.descent() - sizePx
             bounds.set(x, yTop, x + sizePx, yTop + sizePx)
             canvas.drawBitmap(bitmap, null, bounds, filterPaint)
         }

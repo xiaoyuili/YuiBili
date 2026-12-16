@@ -739,6 +739,59 @@ object BiliApi {
         return request
     }
 
+    internal fun fetchRelated(bvid: String, callback: (List<VideoItem>, String?) -> Unit): BiliRequest {
+        val request = BiliRequest()
+        fun deliver(videos: List<VideoItem>, error: String?) {
+            mainHandler.post { if (!request.cancelled) callback(videos, error) }
+        }
+        val current = bvid.trim()
+        val bvPattern = Regex("BV[0-9A-Za-z]{10}")
+        if (!bvPattern.matches(current)) {
+            deliver(emptyList(), "无效的 BV 号")
+            return request
+        }
+        val address = "https://api.bilibili.com/x/web-interface/archive/related?bvid=$current"
+        val call = jsonCall(address, session = BiliSessionStore.cookie())
+        if (!request.attach(call)) return request
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                request.detach(call)
+                deliver(emptyList(), readableError(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val videos = try {
+                    response.use {
+                        val root = BiliHttp.json(it)
+                        ensureSuccess(root)
+                        val data = root.optJSONArray("data") ?: error("未返回相关视频列表")
+                        val seen = hashSetOf(current)
+                        val items = ArrayList<VideoItem>(data.length())
+                        for (i in 0 until data.length()) {
+                            if (request.cancelled) return
+                            val row = data.optJSONObject(i) ?: continue
+                            val id = row.optString("bvid")
+                            if (!bvPattern.matches(id) || id in seen || row.optInt("state") < 0) continue
+                            if (row.isNull("title") || row.optString("title").isBlank()) continue
+                            val video = videoFromJson(row)
+                            if (video.duration <= 0) continue
+                            seen.add(id)
+                            items.add(video)
+                        }
+                        items
+                    }
+                } catch (error: Exception) {
+                    deliver(emptyList(), readableError(error))
+                    return
+                } finally {
+                    request.detach(call)
+                }
+                deliver(videos, null)
+            }
+        })
+        return request
+    }
+
     /** UP主粉丝数（万级由界面格式化）。mid 无效时直接回调 null。 */
     fun fetchFans(mid: Long, callback: (Long?, String?) -> Unit) {
         if (mid <= 0L) { callback(null, null); return }

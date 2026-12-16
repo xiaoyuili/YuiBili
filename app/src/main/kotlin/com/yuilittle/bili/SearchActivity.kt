@@ -817,7 +817,7 @@ class SearchActivity : Activity() {
                 a.getOrNull(i)?.let { if (seen.add(it.seasonId)) merged.add(it) }
                 b.getOrNull(i)?.let { if (seen.add(it.seasonId)) merged.add(it) }
             }
-            gate.pgcItems = merged.take(MAX_PGC_CARDS)
+            gate.pgcItems = merged
             gate.pgcSettled = true
             if (keyword == currentSearchKeyword) {
                 lastPgcKeyword = keyword
@@ -1389,7 +1389,6 @@ class SearchActivity : Activity() {
         const val SUGGEST_DEBOUNCE_MS = 260L
         const val MAX_SUGGESTIONS = 8
         const val SEARCH_LOAD_AHEAD_ROWS = 2
-        const val MAX_PGC_CARDS = 8
         const val PGC_COUNT_TITLE_ID = 0x50474301
         /** PGC 首屏宽限窗：UGC 先回时最多等这么久，超时则本轮不插番剧区，避免后插下推。 */
         const val PGC_FIRST_SCREEN_GRACE_MS = 260L

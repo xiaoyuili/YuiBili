@@ -111,8 +111,19 @@ internal class AudioPlaybackEngine(private val context: Context) {
     var energyBass = 0f
         private set
 
+    private val spectrum = PcmSpectrum()
+    private var spectrumEnabled = false
+
+    fun setSpectrumEnabled(enabled: Boolean) {
+        spectrumEnabled = enabled && !stopped
+        spectrum.setEnabled(spectrumEnabled && player.isPlaying)
+    }
+
+    /** 低频到高频，最多写入 32 个 0..1 的值。 */
+    fun readSpectrum(out: FloatArray) = spectrum.read(out)
+
     init {
-        val analyzer = EnergyAudioProcessor { overall, bass ->
+        val analyzer = EnergyAudioProcessor(spectrum) { overall, bass ->
             energyOverall = overall
             energyBass = bass
         }
@@ -143,6 +154,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
             .also { p ->
                 p.addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(playing: Boolean) {
+                        spectrum.setEnabled(spectrumEnabled && playing)
                         handler.removeCallbacks(stablePlayback)
                         if (playing) handler.postDelayed(stablePlayback, STABLE_PLAYBACK_MS)
                         notifyIsPlaying(playing)
@@ -450,6 +462,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
 
     /** 用户离开音频页时彻底停止：清空媒体与队列，回到空闲态。 */
     fun stopPlayback() {
+        setSpectrumEnabled(false)
         cancelLoad()
         pendingStartMs = 0L
         lastError = ""
@@ -646,6 +659,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
     /** 释放资源，仅在服务销毁时调用。 */
     fun release() {
         stopped = true
+        setSpectrumEnabled(false)
         cancelLoad()
         handler.removeCallbacksAndMessages(null)
         listeners.clear()

@@ -1188,20 +1188,18 @@ internal object CommentSectionUi {
     }
 
     fun applyEmotesToSpannable(
-        activity: Activity,
         sb: SpannableStringBuilder,
         rawText: String,
         emotes: Map<String, String>,
-        sizeDp: Int = 18
+        sizePx: Int
     ) {
         if (emotes.isEmpty()) return
-        val sizePx = activity.dp(sizeDp)
         emotes.forEach { (code, url) ->
             if (code.isBlank() || url.isBlank()) return@forEach
             var idx = rawText.indexOf(code)
             while (idx >= 0) {
                 sb.setSpan(
-                    EmoteImageSpan(code, url, sizePx),
+                    EmoteImageSpan(code, url, sizePx, alignBottom = true),
                     idx,
                     (idx + code.length).coerceAtMost(sb.length),
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -1758,7 +1756,8 @@ internal object CommentSectionUi {
     class EmoteImageSpan(
         val code: String,
         val url: String,
-        private val sizePx: Int
+        private val sizePx: Int,
+        private val alignBottom: Boolean = false
     ) : ReplacementSpan() {
         val spanWidthPx: Int get() = sizePx
         private var host: WeakReference<TextView>? = null
@@ -1775,7 +1774,9 @@ internal object CommentSectionUi {
         }
 
         override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, fm: FontMetricsInt?): Int {
-            if (fm != null) {
+            if (fm != null && alignBottom) {
+                SpaceDynamicCardUi.measureDynamicEmote(paint, sizePx, fm)
+            } else if (fm != null) {
                 // 用 paint 自身的 fontMetrics 作为基准，避免同行多个表情反复累加撑大行高
                 val pfm = paint.fontMetricsInt
                 val fontH = pfm.descent - pfm.ascent
@@ -1800,10 +1801,8 @@ internal object CommentSectionUi {
             val tv = host?.get()
             // draw() 热路径先查内存，未命中时只在视口内由 InlineEmotes 轻量入队
             val bitmap = InlineEmotes.bitmap(url, tv, allowRequest = true) ?: return
-            // 按文字基线中线对齐，保证首行/中间行/末行一致
-            val pfm = paint.fontMetrics
-            val centerY = y + (pfm.ascent + pfm.descent) / 2f
-            val yTop = centerY - sizePx / 2f
+            val yTop = if (alignBottom) y + paint.descent() - sizePx
+                else y + (paint.ascent() + paint.descent() - sizePx) / 2f
             bounds.set(x, yTop, x + sizePx, yTop + sizePx)
             canvas.drawBitmap(bitmap, null, bounds, filterPaint)
         }

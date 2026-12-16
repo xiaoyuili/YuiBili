@@ -317,6 +317,36 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             addChoice("视频截图", MenuIconView.SCREENSHOT, listOf("隐藏弹幕", "保留弹幕"), { if (ScreenshotSettingsStore.keepDanmaku()) 1 else 0 }) {
                 ScreenshotSettingsStore.setKeepDanmaku(context, it == 1)
             }
+            val prefs = context.getSharedPreferences("bili_player", Context.MODE_PRIVATE)
+            val toggle = PillSwitch(context, prefs.getBoolean(RelatedVideosView.PREF_ENABLED, true))
+            appearanceCard.addView(View(context).apply { setBackgroundColor(Ds.colors.lineSoft) },
+                LayoutParams(-1, Ds.hairline(context)).apply { marginStart = dp(62); marginEnd = dp(16) })
+            val row = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(56)
+                setPadding(dp(16), dp(6), dp(16), dp(6))
+                isFocusable = true
+                addView(FrameLayout(context).apply {
+                    background = Ds.card(context, COLOR_ROSE_SOFT, null, Ds.Radius.chip)
+                    addView(VideoCardUi.PlayCountIcon(context, COLOR_ROSE), FrameLayout.LayoutParams(dp(18), dp(16), Gravity.CENTER))
+                }, LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(12) })
+                addView(TextView(context).apply {
+                    text = "相关视频"
+                    textSize = 15f
+                    typeface = Ds.body(true)
+                    setTextColor(COLOR_INK)
+                }, LayoutParams(0, -2, 1f))
+                addView(toggle, LayoutParams(dp(48), dp(28)))
+                fun updateLabel() { contentDescription = if (toggle.isOn) "相关视频，已开启" else "相关视频，已关闭" }
+                updateLabel()
+                setOnClickListener {
+                    toggle.toggle()
+                    prefs.edit().putBoolean(RelatedVideosView.PREF_ENABLED, toggle.isOn).apply()
+                    updateLabel()
+                }
+            }
+            bindRowPress(row)
+            appearanceCard.addView(row, LayoutParams(-1, -2))
         }
         return appearanceCard
     }

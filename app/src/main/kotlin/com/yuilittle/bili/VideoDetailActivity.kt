@@ -135,9 +135,27 @@ class VideoDetailActivity : Activity() {
     }
     private lateinit var gestureLayer: PlayerGestureView
     private lateinit var playerBack: View
+    private lateinit var playerHome: View
+    private var originBvid = ""
+    private var originAid = 0L
+
+    private fun updateHomeButton() {
+        if (!isLocalMode && originBvid.isBlank() && originAid == 0L) {
+            originBvid = currentBvid
+            originAid = currentAid
+        }
+        val same = (originBvid.isNotBlank() && originBvid == currentBvid) ||
+            (originAid > 0L && originAid == currentAid)
+        if (same) {
+            if (originBvid.isBlank()) originBvid = currentBvid
+            if (originAid == 0L) originAid = currentAid
+        }
+        playerHome.visibility = if (!isLocalMode && !same && (currentBvid.isNotBlank() || currentAid > 0L)) View.VISIBLE else View.GONE
+    }
     private lateinit var playerSpinner: BrandSpinnerView
     private lateinit var playerError: TextView
     private lateinit var infoContent: LinearLayout
+    private var relatedVideos: RelatedVideosView? = null
     private lateinit var infoState: TextView
     private lateinit var gestureDetector: GestureDetector
     private val handler = Handler(Looper.getMainLooper())
@@ -425,6 +443,8 @@ class VideoDetailActivity : Activity() {
         DanmakuSettingsStore.init(this)
         currentBvid = savedInstanceState?.getString(EXTRA_BVID) ?: intent.getStringExtra(EXTRA_BVID).orEmpty()
         currentAid = savedInstanceState?.getLong(EXTRA_AID) ?: intent.getLongExtra(EXTRA_AID, 0L)
+        originBvid = savedInstanceState?.getString(ORIGIN_BVID) ?: intent.getStringExtra(ORIGIN_BVID).orEmpty()
+        originAid = savedInstanceState?.getLong(ORIGIN_AID) ?: intent.getLongExtra(ORIGIN_AID, 0L)
         currentCid = savedInstanceState?.getLong(EXTRA_CID) ?: intent.getLongExtra(EXTRA_CID, 0L)
         resumeSegmentIndex = savedInstanceState?.getInt(STATE_SEGMENT_INDEX) ?: 0
         expandedCreatorBvid = savedInstanceState?.getString("expanded_creator_bvid")
@@ -608,6 +628,35 @@ class VideoDetailActivity : Activity() {
             visibility = View.GONE
         }
         topControlsBar.addView(playerBack, LinearLayout.LayoutParams(dp(38), dp(38)))
+        playerHome = object : View(this) {
+            private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = 1.9f
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+            }
+            private val house = Path().apply {
+                moveTo(-9f, -1f); lineTo(0f, -8.5f); lineTo(9f, -1f)
+                moveTo(-7f, -2.5f); lineTo(-7f, 6f); quadTo(-7f, 8f, -5f, 8f)
+                lineTo(5f, 8f); quadTo(7f, 8f, 7f, 6f); lineTo(7f, -2.5f)
+                moveTo(0f, 8f); lineTo(0f, 4f)
+            }
+            override fun onDraw(canvas: Canvas) {
+                canvas.save()
+                canvas.translate(width / 2f, height / 2f)
+                canvas.scale(resources.displayMetrics.density, resources.displayMetrics.density)
+                canvas.drawPath(house, pen)
+                canvas.restore()
+            }
+        }.apply {
+            contentDescription = "回到首页"
+            isFocusable = true
+            Ds.bindPressFeedback(this, 0.88f)
+            setOnClickListener { MainActivity.returnHome(this@VideoDetailActivity) }
+        }
+        topControlsBar.addView(playerHome, LinearLayout.LayoutParams(dp(38), dp(38)))
+        updateHomeButton()
         topControlsBar.addView(playerTopTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             leftMargin = dp(4)
         })
@@ -1041,6 +1090,7 @@ class VideoDetailActivity : Activity() {
             topControlsBar.setPadding(dp(if (compact) 8 else 14), dp(if (compact) 6 else 14), dp(if (compact) 8 else 14), dp(6))
             val topBtnSize = dp(if (compact) 38 else 42)
             playerBack.layoutParams = LinearLayout.LayoutParams(topBtnSize, topBtnSize)
+            playerHome.layoutParams = LinearLayout.LayoutParams(topBtnSize, topBtnSize)
             backgroundPlayBtn.layoutParams = LinearLayout.LayoutParams(topBtnSize, topBtnSize).apply {
                 leftMargin = dp(6)
             }
@@ -3048,6 +3098,7 @@ class VideoDetailActivity : Activity() {
         currentBvid = item.bvid.ifBlank { currentBvid }
         currentAid = aid
         currentCid = cid
+        updateHomeButton()
         currentDetail = selected
         cachedSeason = selected.season?.takeUnless { it.isMultiPage }
         if (!dualQueue) useParts = selected.partSeason != null
@@ -3088,12 +3139,15 @@ class VideoDetailActivity : Activity() {
         currentBvid = episode.bvid.ifBlank { if (sameVideo) currentBvid else "" }
         currentAid = episode.aid
         currentCid = episode.cid
+        updateHomeButton()
         detailGeneration++
         detailRequest?.cancel()
         detailRequest = null
         currentDetail = null
         clearCreatorOverlay()
         if (!sameVideo) {
+            relatedVideos?.dispose()
+            relatedVideos = null
             expandedCreatorBvid = null
             resetComments()
         }
@@ -3148,6 +3202,23 @@ class VideoDetailActivity : Activity() {
     // ─────────────────────────────────────────────────
     //  Info Tab
     // ─────────────────────────────────────────────────
+
+    private fun syncRelatedVideos() {
+        if (!qualityPrefs.getBoolean(RelatedVideosView.PREF_ENABLED, true)) {
+            relatedVideos?.let {
+                it.dispose()
+                infoContent.removeView(it)
+                relatedVideos = null
+            }
+            return
+        }
+        if (isLocalMode || currentDetail == null || pendingIntro != null) return
+        val related = relatedVideos ?: RelatedVideosView(this).also { relatedVideos = it }
+        if (related.parent == null) {
+            infoContent.addView(related, LinearLayout.LayoutParams(-1, -2))
+            related.bind(currentBvid)
+        }
+    }
 
     private fun renderIntroduction(item: VideoItem) {
         if (isFinishing || isDestroyed) return
@@ -3506,6 +3577,7 @@ class VideoDetailActivity : Activity() {
 
         // 合集/多 P：视频属于官方合集或同 BV 的 pages 多 P 时展示。
         renderSeasonSection(item)
+        syncRelatedVideos()
 
         // Measure heights: title width excludes the 30dp chevron+margin so multi-line
         // measurement matches actual laid-out height accurately!
@@ -6352,6 +6424,7 @@ class VideoDetailActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        syncRelatedVideos()
         DanmakuSettingsStore.refreshWords()
         activityResumed = true
         backgroundSwitchLocked = false
@@ -6423,6 +6496,8 @@ class VideoDetailActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         if (::commentScroll.isInitialized) outState.putBundle("comments", commentScroll.saveState())
         rememberPlaybackPosition()
+        outState.putString(ORIGIN_BVID, originBvid)
+        outState.putLong(ORIGIN_AID, originAid)
         outState.putBoolean("queue_parts", useParts)
         outState.putString("expanded_creator_bvid", expandedCreatorBvid)
         outState.putString(EXTRA_BVID, currentBvid)
@@ -6441,6 +6516,7 @@ class VideoDetailActivity : Activity() {
     }
 
     override fun onDestroy() {
+        relatedVideos?.dispose()
         if (::commentScroll.isInitialized) commentScroll.dispose()
         DanmakuSettingsStore.removeListener(danmakuUiSettingsListener)
         danmakuController?.onDestroy()
@@ -6541,12 +6617,23 @@ class VideoDetailActivity : Activity() {
         const val KIND_FAVORITE = 1
         const val KIND_DOWNLOAD = 2
         const val KIND_SHARE = 3
+        private const val ORIGIN_BVID = "video_origin_bvid"
+        private const val ORIGIN_AID = "video_origin_aid"
+
         fun open(context: Context, bvid: String, aid: Long = 0L, cid: Long = 0L) {
             if (bvid.isBlank() && aid <= 0L) return
-            context.startActivity(Intent(context, VideoDetailActivity::class.java)
-                .putExtra(EXTRA_BVID, bvid)
-                .putExtra(EXTRA_AID, aid)
-                .putExtra(EXTRA_CID, cid))
+            context.startActivity(Intent(context, VideoDetailActivity::class.java).apply {
+                putExtra(EXTRA_BVID, bvid)
+                putExtra(EXTRA_AID, aid)
+                putExtra(EXTRA_CID, cid)
+                when (context) {
+                    is VideoDetailActivity -> {
+                        putExtra(ORIGIN_BVID, context.originBvid)
+                        putExtra(ORIGIN_AID, context.originAid)
+                    }
+                    is PgcDetailActivity -> putExtra(ORIGIN_AID, -1L)
+                }
+            })
         }
 
         internal fun openHistory(context: Context, row: VideoItem) {

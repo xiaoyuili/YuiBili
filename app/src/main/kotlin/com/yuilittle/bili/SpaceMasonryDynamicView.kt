@@ -12,7 +12,9 @@ internal class SpaceMasonryDynamicView(
     private val activity: Activity,
     horizontalPaddingDp: Int = Ds.Space.md,
     columnGapDp: Int = Ds.Space.sm,
-    cardBottomGapDp: Int = Ds.Space.sm
+    cardBottomGapDp: Int = Ds.Space.sm,
+    private val columnsForWidth: ((Int) -> Int)? = null,
+    private val makeCard: ((SpaceDynamic, Int) -> View)? = null
 ) : ScrollView(activity) {
     var onScrollYChanged: ((Int) -> Unit)? = null
     var onNearBottom: (() -> Unit)? = null
@@ -21,8 +23,8 @@ internal class SpaceMasonryDynamicView(
     private val forwardFling = OverScroller(activity)
     private val gap = dp(columnGapDp)
     private val bottomGap = dp(cardBottomGapDp)
-    private val leftLane = Lane()
-    private val rightLane = Lane()
+    private val lanes = mutableListOf<Lane>()
+    private val row = LinearLayout(activity).apply { isBaselineAligned = false }
     private val footerHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     private var items: List<SpaceDynamic> = emptyList()
     private var highlight = ""
@@ -42,15 +44,22 @@ internal class SpaceMasonryDynamicView(
         val pad = dp(horizontalPaddingDp)
         setPadding(pad, dp(Ds.Space.sm), pad, dp(Ds.Space.lg))
         val content = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            isBaselineAligned = false
-            addView(leftLane.column, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = gap })
-            addView(rightLane.column, LinearLayout.LayoutParams(0, -2, 1f))
-        }
+        configureColumns(2)
         content.addView(row, LinearLayout.LayoutParams(-1, -2))
         content.addView(footerHost, LinearLayout.LayoutParams(-1, -2))
         addView(content, LayoutParams(-1, -2))
+    }
+
+    private fun configureColumns(count: Int) {
+        row.removeAllViews()
+        lanes.clear()
+        repeat(count) { index ->
+            val lane = Lane()
+            lanes.add(lane)
+            row.addView(lane.column, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                if (index > 0) leftMargin = gap
+            })
+        }
     }
 
     fun setFooter(footer: View) {
@@ -120,7 +129,7 @@ internal class SpaceMasonryDynamicView(
         }
 
         private fun mount(index: Int, at: Int, knownSize: Int): Int {
-            val card = SpaceDynamicCardUi.createCard(
+            val card = makeCard?.invoke(items[index], cardWidth) ?: SpaceDynamicCardUi.createCard(
                 activity, items[index], highlight, cardWidth, true, openDetail, openVideo, feedback
             )
             // 同一列宽下卡片高度固定。图片到达时不让 drawable 的原始尺寸改变列高。
@@ -159,15 +168,20 @@ internal class SpaceMasonryDynamicView(
         scheduled = false
         placed = 0
         dispatched = -1
-        leftLane.reset()
-        rightLane.reset()
+        lanes.forEach { it.reset() }
         scrollTo(0, 0)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0) return
-        val next = (w - paddingLeft - paddingRight - gap) / 2
+        val available = w - paddingLeft - paddingRight
+        val count = columnsForWidth?.invoke(available) ?: 2
+        if (count != lanes.size) {
+            resetWindow()
+            configureColumns(count)
+        }
+        val next = (available - gap * (count - 1)) / count
         if (next != cardWidth) {
             cardWidth = next
             removeCallbacks(rebuild)
@@ -254,8 +268,7 @@ internal class SpaceMasonryDynamicView(
         val bottom = scrollY + height - paddingTop
         val ahead = bottom + height + height / 2
         // 卸载边界比预建边界宽半屏，避免在同一位置反复建卡。
-        leftLane.trim(y - height * 2, bottom + height * 2, y)
-        rightLane.trim(y - height * 2, bottom + height * 2, y)
+        lanes.forEach { it.trim(y - height * 2, bottom + height * 2, y) }
         for (i in 0 until 2) {
             if (!fillOne(y, bottom) && !fillOne(y - height, ahead)) break
             if (i == 1 || System.nanoTime() - start >= 3_000_000L) {
@@ -264,20 +277,20 @@ internal class SpaceMasonryDynamicView(
             }
         }
         if (placed == items.size && dispatched != placed &&
-            maxOf(leftLane.extent, rightLane.extent) <= ahead &&
-            (scrollY > 0 || maxOf(leftLane.extent, rightLane.extent) <= bottom)) {
+            lanes.maxOf { it.extent } <= ahead &&
+            (scrollY > 0 || lanes.maxOf { it.extent } <= bottom)) {
             dispatched = placed
             onNearBottom?.invoke()
         }
     }
 
     private fun fillOne(from: Int, to: Int): Boolean {
-        val shorter = if (leftLane.extent <= rightLane.extent) leftLane else rightLane
+        val shorter = lanes.minBy { it.extent }
+        val below = lanes.firstOrNull { it.needsBelow(to) }
+        val above = lanes.firstOrNull { it.needsAbove(from) }
         when {
-            leftLane.needsBelow(to) -> leftLane.restore(false)
-            rightLane.needsBelow(to) -> rightLane.restore(false)
-            leftLane.needsAbove(from) -> leftLane.restore(true)
-            rightLane.needsAbove(from) -> rightLane.restore(true)
+            below != null -> below.restore(false)
+            above != null -> above.restore(true)
             placed < items.size && shorter.extent < to -> {
                 shorter.append(placed)
                 placed++

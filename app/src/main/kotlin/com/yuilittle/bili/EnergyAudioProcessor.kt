@@ -14,6 +14,7 @@ import kotlin.math.sqrt
  */
 @UnstableApi
 internal class EnergyAudioProcessor(
+    private val spectrum: PcmSpectrum,
     private val onSample: (overall: Float, bass: Float) -> Unit
 ) : BaseAudioProcessor() {
     private var lp = 0f
@@ -21,6 +22,10 @@ internal class EnergyAudioProcessor(
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         return if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) inputAudioFormat
         else AudioProcessor.AudioFormat.NOT_SET
+    }
+
+    override fun onFlush() {
+        spectrum.flush()
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -31,6 +36,7 @@ internal class EnergyAudioProcessor(
 
         val out = replaceOutputBuffer(len)
         val dup = inputBuffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        spectrum.offer(dup, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
         var sumSq = 0.0
         var bassSq = 0.0
         var samples = 0

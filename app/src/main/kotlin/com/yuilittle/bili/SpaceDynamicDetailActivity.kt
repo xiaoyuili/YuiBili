@@ -329,7 +329,6 @@ class SpaceDynamicDetailActivity : Activity() {
 
         // 完整动态正文（无行数限制，内联表情可点预览保存）
         if (item.text.isNotBlank()) {
-            val fullSpannable = buildDetailBodySpannable(item.text, item.richNodes)
             val bodyTv = TextView(this).apply {
                 textSize = 15.5f
                 typeface = Ds.body()
@@ -341,7 +340,8 @@ class SpaceDynamicDetailActivity : Activity() {
                         return source as? android.text.Spannable ?: super.newSpannable(source)
                     }
                 })
-                setText(fullSpannable, TextView.BufferType.SPANNABLE)
+                val size = SpaceDynamicCardUi.dynamicEmoteSize(this)
+                setText(buildDetailBodySpannable(item.text, item.richNodes, size), TextView.BufferType.SPANNABLE)
             }
             CommentSectionUi.attachEmoteSpans(bodyTv)
             CommentSectionUi.installEmoteTapHandler(this, bodyTv, { msg -> showFeedback(msg) })
@@ -356,7 +356,22 @@ class SpaceDynamicDetailActivity : Activity() {
             renderImagesSection(body, item.images)
         }
 
-        // 引用视频子卡（点击直达 VideoDetailActivity）
+        item.original?.let { original ->
+            val reference = object : LinearLayout(this) {
+                private var contentWidth = 0
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val width = MeasureSpec.getSize(widthMeasureSpec)
+                    if (width > 0 && width != contentWidth) {
+                        contentWidth = width
+                        SpaceDynamicCardUi.clearImages(this)
+                        removeAllViews()
+                        SpaceDynamicCardUi.addOriginal(this@SpaceDynamicDetailActivity, this, original, width)
+                    }
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
+            }
+            body.addView(reference, LinearLayout.LayoutParams(-1, -2))
+        }
         item.video?.let { video ->
             renderVideoReferenceCard(body, video)
         }
@@ -385,7 +400,7 @@ class SpaceDynamicDetailActivity : Activity() {
         ))
     }
 
-    private fun buildDetailBodySpannable(rawText: String, richNodes: List<RichNode>): SpannableStringBuilder {
+    private fun buildDetailBodySpannable(rawText: String, richNodes: List<RichNode>, sizePx: Int): SpannableStringBuilder {
         val sb = SpannableStringBuilder(rawText)
         val emoteMap = HashMap<String, String>()
         val topicOrAt = ArrayList<String>()
@@ -411,7 +426,7 @@ class SpaceDynamicDetailActivity : Activity() {
                 idx = rawText.indexOf(token, idx + token.length)
             }
         }
-        CommentSectionUi.applyEmotesToSpannable(this, sb, rawText, emoteMap, sizeDp = 19)
+        CommentSectionUi.applyEmotesToSpannable(sb, rawText, emoteMap, sizePx)
         return sb
     }
 
@@ -745,6 +760,7 @@ class SpaceDynamicDetailActivity : Activity() {
                 })
             }
 
+            item.original?.let { root.put("original", JSONObject(serializeDynamic(it))) }
             root.put("stats", JSONObject().apply {
                 item.stats.comment?.let { put("comment", it) }
                 item.stats.like?.let { put("like", it) }
@@ -824,6 +840,7 @@ class SpaceDynamicDetailActivity : Activity() {
                     title = root.optString("title").ifBlank { null },
                     commentOid = root.optString("commentOid").ifBlank { null },
                     commentType = if (root.has("commentType")) root.optInt("commentType") else null,
+                    original = root.optJSONObject("original")?.let { deserializeDynamic(it.toString()) },
                     supportsDetail = root.optBoolean("supportsDetail", false)
                 )
             } catch (_: Exception) {

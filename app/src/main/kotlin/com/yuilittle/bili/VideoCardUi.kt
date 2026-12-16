@@ -477,16 +477,16 @@ internal object VideoCardUi {
     }
 
     /** 封面左下角轻量圆角播放量小图标。 */
-    private class PlayCountIcon(context: Context) : View(context) {
+    class PlayCountIcon(context: Context, tint: Int = 0xF5FFFFFF.toInt()) : View(context) {
         private val density = resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xF5FFFFFF.toInt()
+            color = tint
             style = Paint.Style.STROKE
             strokeWidth = 1.1f * density
             strokeJoin = Paint.Join.ROUND
         }
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xF5FFFFFF.toInt()
+            color = tint
             style = Paint.Style.FILL
         }
         private val box = RectF()

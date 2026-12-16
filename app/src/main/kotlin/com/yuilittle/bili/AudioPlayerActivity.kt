@@ -148,12 +148,6 @@ class AudioPlayerActivity : Activity() {
     private var isSeeking = false
     private var seekWasPlaying = false
 
-    /** 实时音频能量电平（0f..1f），由 Media3 AudioProcessor 回调更新给粒子视觉层。 */
-    @Volatile
-    private var audioLevelSmooth = 0f
-    @Volatile
-    private var audioBassSmooth = 0f
-
     // ── UI 引用 ──
     private lateinit var rootLayout: FrameLayout
     private lateinit var stageContainer: FrameLayout
@@ -173,9 +167,8 @@ class AudioPlayerActivity : Activity() {
     private var activeEqualizer: EqualizerBarsView? = null
 
     // 当前风格舞台子视图引用（用于控制旋转/暂停/粒子状态）
-    private var vinylDiscView: VinylDiscView? = null
-    private var cassetteView: CassetteDeckView? = null
-    private var particleView: BeatParticleView? = null
+    private var artwork: AudioArtwork? = null
+    private var particleView: SpectrumStage? = null
 
     private val progressRunnable = object : Runnable {
         override fun run() {
@@ -184,36 +177,6 @@ class AudioPlayerActivity : Activity() {
             if (activityResumed && player != null && (player.isPlaying || player.playWhenReady)) {
                 handler.postDelayed(this, 200L)
             }
-        }
-    }
-
-    /** 能量采样定时器：与进度刷新解耦，保证粒子响应足够细腻。 */
-    private val energyRunnable = object : Runnable {
-        override fun run() {
-            sampleAudioEnergy()
-            val player = exoPlayer
-            if (activityResumed && player != null && (player.isPlaying || player.playWhenReady)) {
-                handler.postDelayed(this, 60L)
-            }
-        }
-    }
-
-    /** 从引擎取实时能量并做快攻慢放平滑，供粒子与音柱使用。 */
-    private fun sampleAudioEnergy() {
-        val engine = playbackEngine
-        val playing = engine?.isPlaying() == true
-        val targetLevel = if (playing) engine.energyOverall.coerceIn(0f, 1f) else 0f
-        val targetBass = if (playing) engine.energyBass.coerceIn(0f, 1f) else 0f
-        // 上冲快、回落慢
-        audioLevelSmooth = if (targetLevel > audioLevelSmooth) {
-            audioLevelSmooth + (targetLevel - audioLevelSmooth) * 0.55f
-        } else {
-            audioLevelSmooth + (targetLevel - audioLevelSmooth) * 0.12f
-        }
-        audioBassSmooth = if (targetBass > audioBassSmooth) {
-            audioBassSmooth + (targetBass - audioBassSmooth) * 0.55f
-        } else {
-            audioBassSmooth + (targetBass - audioBassSmooth) * 0.12f
         }
     }
 
@@ -628,6 +591,7 @@ class AudioPlayerActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             return
         }
+        while (stageHost.childCount > 1) stageHost.removeViewAt(0)
         val newStage = build()
         val outgoing = stageHost.getChildAt(0)
         val widthPx = stageHost.width.takeIf { it > 0 } ?: dp(280)
@@ -662,131 +626,63 @@ class AudioPlayerActivity : Activity() {
     }
 
 
-    /** 统一舞台封面加载：本地任务优先本地文件，在线模式用分集封面。 */
-    private fun loadStageCover(iv: ImageView, task: DownloadManager.Task?, onlineUrl: String) {
-        if (task != null) {
-            DownloadUiShared.loadTaskCover(iv, task)
-            return
+    private fun loadStageCover(iv: ImageView, task: DownloadManager.Task?) {
+        val url = task?.coverUrl ?: currentOnlineEpisode?.cover.orEmpty().ifBlank {
+            onlineLaunch?.season?.cover.orEmpty()
         }
-        if (onlineUrl.isNotBlank()) {
-            CoverLoader.load(iv, onlineUrl, cropThumb = false)
-        } else {
-            CoverLoader.clear(iv)
+        fun remote() {
+            CoverLoader.load(iv, url, original = true, cropThumb = false, animate = false,
+                allowAnimatedGif = false, preservePlaceholder = true)
         }
+        val local = task?.coverPath.orEmpty()
+        if (local.isNotBlank()) CoverLoader.loadLocal(iv, local, 2048) { remote() } else remote()
     }
 
     private fun createVisualStageView(task: DownloadManager.Task?): View {
-        vinylDiscView = null
-        cassetteView = null
+        artwork?.setSpinning(false)
+        particleView?.setActive(false)
+        artwork = null
         particleView = null
-        val isPlayingNow = exoPlayer?.isPlaying == true || (userWantsPlayback && activityResumed)
-        val onlineEp = if (isOnlineMode) currentOnlineEpisode else null
-        val coverUrl = onlineEp?.cover.orEmpty()
-
-        return when (visualStyle) {
-            VisualStyle.COVER -> buildCoverStage(task, coverUrl)
-            VisualStyle.VINYL -> {
-                val disc = VinylDiscView(this, task, coverUrl).apply { setSpinning(isPlayingNow) }
-                vinylDiscView = disc
-                FrameLayout(this).apply {
-                    clipChildren = false
-                    addView(disc, FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val stage = when (visualStyle) {
+            VisualStyle.COVER -> FrameLayout(this).apply {
+                val cover = object : ImageView(this@AudioPlayerActivity) {
+                    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                        val w = MeasureSpec.getSize(widthMeasureSpec)
+                        val h = MeasureSpec.getSize(heightMeasureSpec)
+                        val art = drawable
+                        val aspect = if (art != null && art.intrinsicHeight > 0 && art.intrinsicWidth > 0)
+                            art.intrinsicWidth.toFloat() / art.intrinsicHeight else 16f / 9f
+                        setMeasuredDimension(minOf(w, (h * aspect).toInt()), minOf(h, (w / aspect).toInt()))
+                    }
+                }.apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    background = Ds.card(context, Ds.colors.cover, Ds.colors.lineSoft, Ds.Radius.card)
+                    Ds.clipRounded(this, Ds.Radius.card)
                 }
+                addView(cover, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+                loadStageCover(cover, task)
             }
-            VisualStyle.CASSETTE -> {
-                val deck = CassetteDeckView(
-                    this, task,
-                    onlineTitle = onlineEp?.title.orEmpty(),
-                    onlineCoverUrl = coverUrl
-                ).apply { setSpinning(isPlayingNow) }
-                cassetteView = deck
-                FrameLayout(this).apply {
-                    addView(deck, FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-                }
+            VisualStyle.VINYL, VisualStyle.CASSETTE -> AudioArtwork(this, visualStyle == VisualStyle.CASSETTE).also {
+                artwork = it
+                if (visualStyle == VisualStyle.VINYL) loadStageCover(it.label, task)
             }
-            VisualStyle.PARTICLES -> {
-                val pv = BeatParticleView(this) { audioLevelSmooth to audioBassSmooth }.apply {
-                    setActive(isPlayingNow)
-                }
-                particleView = pv
-                FrameLayout(this).apply {
-                    addView(pv, FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-                }
-            }
+            VisualStyle.PARTICLES -> SpectrumStage(this) { output ->
+                playbackEngine?.readSpectrum(output) ?: output.fill(0f)
+            }.also { particleView = it }
         }
+        updateStagePlayback(exoPlayer?.isPlaying == true)
+        return stage
     }
 
-    /** 封面舞台：按封面真实宽高比自适应，完整展示不裁切。 */
-    private fun buildCoverStage(task: DownloadManager.Task?, onlineCoverUrl: String): View {
-        val c = Ds.colors
-        val wrapper = FrameLayout(this)
-        val stageW = (stageHost.width.takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels - dp(36)))
-            .coerceAtLeast(dp(200))
-        val stageH = (stageHost.height.takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels * 0.44f).toInt())
-            .coerceAtLeast(dp(160))
-        val defaultW = stageW
-        val defaultH = (defaultW * 9f / 16f).toInt().coerceAtMost(stageH)
-        val card = FrameLayout(this).apply {
-            background = Ds.card(this@AudioPlayerActivity, c.cover, c.lineSoft, Ds.Radius.card)
-            Ds.clipRounded(this, Ds.Radius.card)
-        }
-        val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-        // 舞台封面按大尺寸加载，避免 120dp 缩略图放大后发糊
-        if (task != null) {
-            val localPath = task.coverPath
-            val remoteUrl = task.coverUrl
-            if (localPath.isNotBlank() && File(localPath).exists()) {
-                CoverLoader.loadLocal(iv, localPath, dp(360)) { target ->
-                    if (remoteUrl.isNotBlank()) CoverLoader.load(target, remoteUrl, cropThumb = false)
-                }
-            } else if (remoteUrl.isNotBlank()) {
-                CoverLoader.load(iv, remoteUrl, cropThumb = false)
-            } else {
-                CoverLoader.clear(iv)
-            }
-        } else if (onlineCoverUrl.isNotBlank()) {
-            CoverLoader.load(iv, onlineCoverUrl, cropThumb = false)
-        } else {
-            CoverLoader.clear(iv)
-        }
-        card.addView(iv, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        wrapper.addView(card, FrameLayout.LayoutParams(defaultW, defaultH, Gravity.CENTER))
-
-        // 拿到真实图片尺寸后按宽高比重排，保证完整显示
-        iv.post {
-            val d = iv.drawable ?: return@post
-            val iw = d.intrinsicWidth
-            val ih = d.intrinsicHeight
-            if (iw <= 0 || ih <= 0 || !iv.isAttachedToWindow) return@post
-            val aspect = (iw.toFloat() / ih.toFloat()).coerceIn(0.65f, 2.2f)
-            var targetW = stageW
-            var targetH = (targetW / aspect).toInt()
-            if (targetH > stageH) {
-                targetH = stageH
-                targetW = (targetH * aspect).toInt()
-            }
-            targetW = targetW.coerceAtLeast(dp(160))
-            targetH = targetH.coerceAtLeast(dp(120))
-            val lp = card.layoutParams as FrameLayout.LayoutParams
-            if (lp.width != targetW || lp.height != targetH) {
-                lp.width = targetW
-                lp.height = targetH
-                card.layoutParams = lp
-                card.invalidateOutline()
-            }
-        }
-        return wrapper
+    private fun updateStagePlayback(playing: Boolean) {
+        val active = playing && activityResumed
+        artwork?.setSpinning(active)
+        particleView?.setActive(active)
+        playbackEngine?.setSpectrumEnabled(active && particleView != null && !MotionTokens.isReduced(this))
     }
-
 
     private fun syncStageMotion(playing: Boolean) {
-        vinylDiscView?.setSpinning(playing)
-        cassetteView?.setSpinning(playing)
-        particleView?.setActive(playing)
+        updateStagePlayback(playing)
         playBtn.setPlaying(playing)
     }
 
@@ -1026,85 +922,90 @@ class AudioPlayerActivity : Activity() {
         }
         head.addView(headCount, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
         var dismissWithAnim: () -> Unit = { dialog.dismiss() }
-        var currentRowView: View? = null
+        val online = isOnlineMode
+        val scroll = android.widget.ListView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            divider = ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(if (isWide) 6 else Ds.Space.sm)
+            selector = ColorDrawable(Color.TRANSPARENT)
+            setItemsCanFocus(true)
+        }
+        val queueAdapter = object : android.widget.BaseAdapter() {
+            // 引擎回调会重新填充队列，单次刷新间保持 ListView 的数量和位置一致。
+            private var episodes = if (online) onlineQueue.toList() else emptyList()
+            private var tasks = if (online) emptyList() else playlist.toList()
+            private var current = currentPosition()
 
-        fun rebuildList() {
-            listContainer.removeAllViews()
-            currentRowView = null
-            activeEqualizer?.setAnimating(false)
-            activeEqualizer = null
-            val rowGap = dp(if (isWide) 6 else 8)
-            if (isOnlineMode) {
-                headCount.text = "播放列表（${onlineQueue.size}）"
-                onlineQueue.forEachIndexed { idx, ep ->
-                    val isCurrent = currentOnlineEpisode?.samePlaybackPart(ep) == true
-                    val row = buildQueueRow(
-                        index = idx,
-                        title = ep.title.ifBlank { "未命名音频" },
-                        subtitle = DownloadUiShared.formatDurationMs(ep.duration.toLong() * 1000L),
-                        isCurrent = isCurrent,
-                        showRemove = false,
-                        compact = isWide,
-                        onRemove = null
-                    ) {
+            private fun currentPosition(): Int = if (online) {
+                episodes.indexOfFirst { currentOnlineEpisode?.samePlaybackPart(it) == true }
+            } else tasks.indexOfFirst { it.id == currentTaskId }
+
+            fun locateCurrent() {
+                if (current >= 0) scroll.setSelectionFromTop(current, scroll.height / 3)
+            }
+
+            fun refresh() {
+                if (online) episodes = onlineQueue.toList() else tasks = playlist.toList()
+                current = currentPosition()
+                headCount.text = "播放列表（$count）"
+                notifyDataSetChanged()
+                if (online) locateCurrent()
+            }
+
+            override fun getCount() = if (online) episodes.size else tasks.size
+            override fun getItem(position: Int): Any = if (online) episodes[position] else tasks[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getViewTypeCount() = 3
+            override fun getItemViewType(position: Int) = when {
+                position == current -> 1
+                !online && tasks.size > 1 -> 2
+                else -> 0
+            }
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val type = getItemViewType(position)
+                val row = convertView ?: buildQueueRow(type == 1, type == 2, isWide)
+                val holder = row.tag as QueueRowHolder
+                holder.number?.text = (position + 1).toString()
+                if (online) {
+                    val ep = episodes[position]
+                    holder.title.text = ep.title.ifBlank { "未命名音频" }
+                    holder.subtitle.text = DownloadUiShared.formatDurationMs(ep.duration.toLong() * 1000L)
+                    row.setOnClickListener {
                         dismissWithAnim()
-                        if (!isCurrent) {
-                            switchOnlineEpisode(ep, slideDir = if (idx > currentOnlineIndex()) 1 else -1)
+                        if (currentOnlineEpisode?.samePlaybackPart(ep) != true) {
+                            switchOnlineEpisode(ep, slideDir = if (position > currentOnlineIndex()) 1 else -1)
                         }
                     }
-                    if (isCurrent) currentRowView = row
-                    listContainer.addView(
-                        row,
-                        LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = rowGap }
-                    )
-                }
-                return
-            }
-            headCount.text = "播放列表（${playlist.size}）"
-            playlist.forEachIndexed { idx, ep ->
-                val isCurrent = ep.id == currentTaskId
-                val row = buildQueueRow(
-                    index = idx,
-                    title = ep.title.ifBlank { "未命名音频" },
-                    subtitle = listOfNotNull(
-                        ep.owner.takeIf { it.isNotBlank() },
-                        DownloadUiShared.formatDurationMs(ep.durationMs)
-                    ).joinToString(" · "),
-                    isCurrent = isCurrent,
-                    showRemove = playlist.size > 1 && !isCurrent,
-                    compact = isWide,
-                    onRemove = {
+                } else {
+                    val ep = tasks[position]
+                    holder.title.text = ep.title.ifBlank { "未命名音频" }
+                    val duration = DownloadUiShared.formatDurationMs(ep.durationMs)
+                    holder.subtitle.text = if (ep.owner.isBlank()) duration else "${ep.owner} · $duration"
+                    holder.remove?.setOnClickListener {
+                        if (ep.id == currentTaskId || playlist.size <= 1) return@setOnClickListener
                         playlist.removeAll { it.id == ep.id }
                         persistPlaylistIfEnabled()
-                        rebuildList()
+                        refresh()
                     }
-                ) {
-                    dismissWithAnim()
-                    if (!isCurrent) {
-                        switchToTask(
-                            ep.id,
-                            slideDir = if (idx > playlist.indexOfFirst { it.id == currentTaskId }) 1 else -1
-                        )
+                    row.setOnClickListener {
+                        dismissWithAnim()
+                        if (ep.id != currentTaskId) {
+                            val playing = playlist.indexOfFirst { it.id == currentTaskId }
+                            switchToTask(ep.id, slideDir = if (position > playing) 1 else -1)
+                        }
                     }
                 }
-                if (isCurrent) currentRowView = row
-                listContainer.addView(
-                    row,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = rowGap }
-                )
+                return row
             }
         }
+        scroll.adapter = queueAdapter
 
         // 在线模式：原「添加」位置换成合集排序；本地模式保留添加
         val actionChip: View = if (isOnlineMode) {
-            buildSortChip { rebuildList() }
+            buildSortChip { queueAdapter.refresh() }
         } else {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1139,13 +1040,14 @@ class AudioPlayerActivity : Activity() {
                 })
         }
 
-        rebuildList()
-
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(listContainer)
-        }
+        headCount.text = "播放列表（${queueAdapter.count}）"
+        scroll.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int,
+                                        oldL: Int, oldT: Int, oldR: Int, oldB: Int) {
+                v.removeOnLayoutChangeListener(this)
+                queueAdapter.locateCurrent()
+            }
+        })
         if (isWide) {
             // 平板右侧悬浮面板：高度克制并上下留白、四周圆角，从右向左优雅滑入，且自动滚动定位到正在播放项
             sheet.addView(scroll, LinearLayout.LayoutParams(
@@ -1197,11 +1099,6 @@ class AudioPlayerActivity : Activity() {
                 attributes = attributes.apply { gravity = Gravity.FILL }
             }
             dialog.show()
-            scroll.post {
-                val target = currentRowView ?: return@post
-                val y = (target.top - scroll.height / 3).coerceAtLeast(0)
-                scroll.scrollTo(0, y)
-            }
             overlay.animate().alpha(1f).setDuration(190L).start()
             sheet.animate().translationX(0f).setDuration(230L)
                 .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
@@ -1227,17 +1124,14 @@ class AudioPlayerActivity : Activity() {
         }
     }
 
-    /** 播放列表单行：序号或跳动音柱 + 标题/副标题 + 可选移除。 */
-    private fun buildQueueRow(
-        index: Int,
-        title: String,
-        subtitle: String,
-        isCurrent: Boolean,
-        showRemove: Boolean,
-        compact: Boolean = false,
-        onRemove: (() -> Unit)?,
-        onClick: () -> Unit
-    ): View {
+    private class QueueRowHolder(
+        val number: TextView?,
+        val title: TextView,
+        val subtitle: TextView,
+        val remove: TextView?
+    )
+
+    private fun buildQueueRow(isCurrent: Boolean, showRemove: Boolean, compact: Boolean): View {
         val c = Ds.colors
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1246,16 +1140,17 @@ class AudioPlayerActivity : Activity() {
                 this@AudioPlayerActivity,
                 if (isCurrent) c.accentSoft else c.surfaceRaised,
                 if (isCurrent) c.accent else c.lineSoft,
-                if (compact) 10 else Ds.Radius.control
+                if (compact) Ds.Radius.chip else Ds.Radius.control
             )
             val vPad = dp(if (compact) 8 else 10)
             val hPad = dp(if (compact) 10 else 12)
             setPadding(hPad, vPad, dp(10), vPad)
             isClickable = true
+            isFocusable = true
             Ds.bindPressFeedback(this, 0.98f)
-            setOnClickListener { onClick() }
         }
-        val leadW = dp(if (compact) 22 else 26)
+        val leadW = dp(if (compact) 30 else Ds.Space.xxl)
+        var number: TextView? = null
         if (isCurrent) {
             val eq = EqualizerBarsView(
                 this,
@@ -1264,31 +1159,34 @@ class AudioPlayerActivity : Activity() {
             activeEqualizer = eq
             row.addView(eq, LinearLayout.LayoutParams(leadW, dp(if (compact) 17 else 20)))
         } else {
-            row.addView(TextView(this).apply {
-                text = "${index + 1}"
+            number = TextView(this).apply {
+                maxLines = 1
                 textSize = if (compact) 11.5f else 12f
                 typeface = Ds.body(bold = true)
                 fontFeatureSettings = "tnum"
                 setTextColor(c.muted)
                 gravity = Gravity.CENTER
-            }, LinearLayout.LayoutParams(leadW, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
+            row.addView(number, LinearLayout.LayoutParams(leadW, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
 
         val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        info.addView(TextView(this).apply {
-            text = title
+        val title = TextView(this).apply {
             textSize = if (compact) 12.5f else 13.5f
             typeface = Ds.body(bold = isCurrent)
             setTextColor(if (isCurrent) c.accent else c.text)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-        })
-        info.addView(TextView(this).apply {
-            text = subtitle
+        }
+        info.addView(title)
+        val subtitle = TextView(this).apply {
             textSize = if (compact) 10.5f else 11f
+            typeface = Ds.body()
             setTextColor(if (isCurrent) c.accent else c.muted)
             maxLines = 1
-        }, LinearLayout.LayoutParams(
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        info.addView(subtitle, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(2)
         })
@@ -1296,17 +1194,20 @@ class AudioPlayerActivity : Activity() {
             leftMargin = dp(6); rightMargin = dp(6)
         })
 
-        if (showRemove && onRemove != null) {
-            row.addView(TextView(this).apply {
+        val remove = if (showRemove) {
+            TextView(this).apply {
                 text = "移除"
+                typeface = Ds.body()
                 textSize = 11f
                 setTextColor(c.muted)
                 background = Ds.pill(this@AudioPlayerActivity, c.surface, c.lineSoft)
                 setPadding(dp(9), dp(4), dp(9), dp(4))
                 isClickable = true
-                setOnClickListener { onRemove() }
-            })
-        }
+                isFocusable = true
+                Ds.bindPressFeedback(this)
+            }.also { row.addView(it) }
+        } else null
+        row.tag = QueueRowHolder(number, title, subtitle, remove)
         return row
     }
 
@@ -1725,14 +1626,7 @@ class AudioPlayerActivity : Activity() {
             if (isFinishing || isDestroyed) return
             syncStageMotion(isPlaying)
             handler.removeCallbacks(progressRunnable)
-            handler.removeCallbacks(energyRunnable)
-            if (isPlaying) {
-                handler.post(progressRunnable)
-                handler.post(energyRunnable)
-            } else {
-                audioLevelSmooth = 0f
-                audioBassSmooth = 0f
-            }
+            if (isPlaying) handler.post(progressRunnable)
         }
 
         override fun onPlaybackEnded() = Unit
@@ -1802,7 +1696,7 @@ class AudioPlayerActivity : Activity() {
         if (dur > 0L) {
             val fraction = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
             seekBar.setFraction(fraction)
-            cassetteView?.setProgress(fraction)
+            if (visualStyle == VisualStyle.CASSETTE) artwork?.setProgress(fraction)
             totalTimeView.text = DownloadUiShared.formatDurationMs(dur)
         } else {
             seekBar.setFraction(0f)
@@ -1832,7 +1726,6 @@ class AudioPlayerActivity : Activity() {
         activityResumed = true
         // 不覆盖通知栏/锁屏设定的播放意图，仅刷新 UI 与进度
         handler.post(progressRunnable)
-        handler.post(energyRunnable)
         playbackEngine?.let {
             syncStageMotion(it.isPlaying())
             updateProgressUi()
@@ -1842,7 +1735,7 @@ class AudioPlayerActivity : Activity() {
     override fun onPause() {
         activityResumed = false
         handler.removeCallbacks(progressRunnable)
-        handler.removeCallbacks(energyRunnable)
+        updateStagePlayback(false)
         // 播放交给服务继续，此处不暂停
         super.onPause()
     }
@@ -1889,1173 +1782,6 @@ class AudioPlayerActivity : Activity() {
     }
 
     // ── 自定义图形与动效控件 ────────────────────────────────────
-
-    /** 实时 PCM 能量采样 AudioProcessor（16-bit PCM，无须 RECORD_AUDIO 权限）。 */
-    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    /**
-     * 风格 2：黑胶唱片舞台。
-     * 静态盘面（渐变 + 沟槽 + 高光弧 + 暗角）与旋转内芯（Label 贴纸 + 封面 + 压模环）分层，
-     * 保证环境高光不随盘旋转，符合真实物理。
-     */
-    private inner class VinylDiscView(
-        context: Context,
-        task: DownloadManager.Task?,
-        private val onlineCoverUrl: String = ""
-    ) : FrameLayout(context) {
-        private val discSize: Int
-        private val spinView: FrameLayout
-        private val spinAnimator: ObjectAnimator
-        private val toneArm: ToneArmView
-        private var platter: VinylPlatterView? = null
-
-        init {
-            // 盘面缩小并预留四周空间：外圈投影、以及唱臂（盘径 1.12 倍）都不能被父容器裁剪
-            discSize = min(
-                resources.displayMetrics.widthPixels - dp(104),
-                (resources.displayMetrics.heightPixels * 0.29f).toInt()
-            ).coerceAtLeast(dp(170))
-
-            // 静态盘面：光影与沟槽固定不动
-            val platterView = VinylPlatterView(context)
-            platter = platterView
-            addView(platterView, LayoutParams(discSize, discSize, Gravity.CENTER))
-
-            // 旋转层：Label 贴纸 + 封面 + 压模环
-            val label = (discSize * 0.83f).toInt()
-            val coverSize = (discSize * 0.348f).toInt()
-            spinView = FrameLayout(context).apply {
-                addView(object : View(context) {
-                    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        style = Paint.Style.STROKE
-                    }
-                    private val rect = RectF()
-
-                    override fun onDraw(canvas: Canvas) {
-                        val cx = width / 2f
-                        val cy = height / 2f
-                        val r = min(cx, cy)
-                        // 纸标边沿
-                        ringPaint.color = 0xFFF0EDE5.toInt()
-                        ringPaint.style = Paint.Style.STROKE
-                        ringPaint.strokeWidth = r * 0.07f
-                        canvas.drawCircle(cx, cy, r * 0.7725f, ringPaint)
-                        // 压边暗槽
-                        ringPaint.color = 0xD908090C.toInt()
-                        ringPaint.strokeWidth = r * 0.026f
-                        canvas.drawCircle(cx, cy, r * 0.810f, ringPaint)
-                        // 细环纹
-                        ringPaint.color = 0x2E18191C.toInt()
-                        ringPaint.strokeWidth = r * 0.012f
-                        canvas.drawCircle(cx, cy, r * 0.745f, ringPaint)
-                    }
-                }, LayoutParams(label, label, Gravity.CENTER))
-
-                val coverCircle = FrameLayout(context).apply {
-                    outlineProvider = object : android.view.ViewOutlineProvider() {
-                        override fun getOutline(view: View, outline: android.graphics.Outline) {
-                            outline.setOval(0, 0, view.width, view.height)
-                        }
-                    }
-                    clipToOutline = true
-                }
-                val iv = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-                loadStageCover(iv, task, onlineCoverUrl)
-                coverCircle.addView(iv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-                coverCircle.addView(object : View(context) {
-                    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        style = Paint.Style.STROKE
-                    }
-                    override fun onDraw(canvas: Canvas) {
-                        val cx = width / 2f
-                        val cy = height / 2f
-                        val r = min(cx, cy)
-                        // 压模环
-                        ringPaint.color = 0x3A000000.toInt()
-                        ringPaint.strokeWidth = dp(1.2f).toFloat()
-                        canvas.drawCircle(cx, cy, r * 0.392f, ringPaint)
-                        ringPaint.color = 0x2EFFFFFF.toInt()
-                        ringPaint.strokeWidth = dp(0.8f).toFloat()
-                        canvas.drawCircle(cx, cy, r * 0.378f, ringPaint)
-                        // 边缘暗角
-                        ringPaint.color = 0x22000000.toInt()
-                        ringPaint.strokeWidth = dp(1.5f).toFloat()
-                        canvas.drawCircle(cx, cy, r * 0.932f, ringPaint)
-                    }
-                }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-                // 中心轴孔
-                addView(object : View(context) {
-                    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        style = Paint.Style.FILL
-                    }
-                    override fun onDraw(canvas: Canvas) {
-                        val cx = width / 2f
-                        val cy = height / 2f
-                        val r = min(cx, cy)
-                        fillPaint.color = 0x66000000.toInt()
-                        canvas.drawCircle(cx, cy, r * 0.058f, fillPaint)
-                        fillPaint.color = Ds.colors.bg
-                        canvas.drawCircle(cx, cy, r * 0.048f, fillPaint)
-                    }
-                }, LayoutParams((coverSize * 0.34f).toInt(), (coverSize * 0.34f).toInt(), Gravity.CENTER))
-                addView(coverCircle, LayoutParams(coverSize, coverSize, Gravity.CENTER))
-            }
-            addView(spinView, LayoutParams(discSize, discSize, Gravity.CENTER))
-
-            toneArm = ToneArmView(context)
-            addView(toneArm, LayoutParams((discSize * 1.12f).toInt(), (discSize * 1.12f).toInt(), Gravity.CENTER))
-
-            spinAnimator = ObjectAnimator.ofFloat(spinView, View.ROTATION, 0f, 360f).apply {
-                duration = 14_000L
-                repeatCount = ObjectAnimator.INFINITE
-                interpolator = LinearInterpolator()
-            }
-        }
-
-        fun setSpinning(spinning: Boolean) {
-            toneArm.setEngaged(spinning)
-            if (MotionTokens.isReduced(context)) return
-            if (spinning) {
-                if (!spinAnimator.isStarted) spinAnimator.start()
-                else if (spinAnimator.isPaused) spinAnimator.resume()
-            } else if (spinAnimator.isRunning) {
-                spinAnimator.pause()
-            }
-        }
-
-        override fun onDetachedFromWindow() {
-            spinAnimator.cancel()
-            super.onDetachedFromWindow()
-        }
-    }
-
-    /** 黑胶静态盘面：锥形渐变 + 音轨沟槽 + 曲目分隔带 + 双高光弧 + 边缘暗角。 */
-    private inner class VinylPlatterView(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val groovePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-        private val rect = RectF()
-        private var sweepShader: SweepGradient? = null
-        private var vignetteShader: RadialGradient? = null
-        private var bakedSize = 0
-
-        private val sweepColors = intArrayOf(
-            0xFF0E0F13.toInt(), 0xFF282C35.toInt(), 0xFF363B47.toInt(), 0xFF1F222A.toInt(),
-            0xFF0D0E12.toInt(), 0xFF121419.toInt(), 0xFF2B2F39.toInt(), 0xFF3E4452.toInt(),
-            0xFF242730.toInt(), 0xFF0E0F13.toInt(), 0xFF0E0F13.toInt()
-        )
-        private val sweepPositions = floatArrayOf(
-            0f, 0.10f, 0.13f, 0.19f, 0.32f, 0.48f, 0.58f, 0.63f, 0.69f, 0.84f, 1f
-        )
-        private val trackGaps = floatArrayOf(0.805f, 0.665f, 0.515f)
-
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            bakedSize = min(w, h)
-            if (bakedSize <= 0) return
-            val cx = w / 2f
-            val cy = h / 2f
-            sweepShader = SweepGradient(cx, cy, sweepColors, sweepPositions)
-            vignetteShader = RadialGradient(
-                cx, cy, (bakedSize * 0.5f).coerceAtLeast(1f),
-                intArrayOf(0x00000000.toInt(), 0x00000000.toInt(), 0x480A0B0F.toInt(), 0x1408090C.toInt(), 0x7A07080B.toInt()),
-                floatArrayOf(0f, 0.82f, 0.90f, 0.94f, 1f),
-                android.graphics.Shader.TileMode.CLAMP
-            )
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
-            // 留出至少 4dp 给外圈投影，超出会被 View 边界裁切
-            val r = (min(cx, cy) - dp(5)).coerceAtLeast(1f)
-
-            // 外围投影
-            paint.style = Paint.Style.STROKE
-            paint.shader = null
-            paint.color = 0x2E000000.toInt()
-            paint.strokeWidth = dp(3f).toFloat()
-            canvas.drawCircle(cx, cy, r * 1.015f, paint)
-            paint.color = 0x14000000.toInt()
-            paint.strokeWidth = dp(4f).toFloat()
-            canvas.drawCircle(cx, cy, r * 1.028f, paint)
-
-            // 盘体锥形光泽
-            paint.style = Paint.Style.FILL
-            paint.shader = sweepShader
-            canvas.drawCircle(cx, cy, r, paint)
-            paint.shader = vignetteShader
-            canvas.drawCircle(cx, cy, r, paint)
-            paint.shader = null
-
-            // 沟槽与曲目分隔带
-            groovePaint.color = 0x26FFFFFF.toInt()
-            groovePaint.strokeWidth = dp(0.7f).toFloat()
-            canvas.drawCircle(cx, cy, r * 0.972f, groovePaint)
-            for ((groupIndex, group) in listOf(0.94f to 0.82f, 0.79f to 0.68f, 0.65f to 0.53f).withIndex()) {
-                val (outer, inner) = group
-                val steps = 6
-                for (i in 0 until steps) {
-                    val ratio = outer - (outer - inner) * (i / (steps - 1f))
-                    groovePaint.strokeWidth = dp(if (i % 2 == 0) 0.6f else 0.9f).toFloat()
-                    groovePaint.color = when (i % 3) {
-                        0 -> 0x0DFFFFFF.toInt()
-                        1 -> 0x18FFFFFF.toInt()
-                        else -> 0x22FFFFFF.toInt()
-                    }
-                    canvas.drawCircle(cx, cy, r * ratio, groovePaint)
-                }
-            }
-            for (gap in trackGaps) {
-                groovePaint.color = 0x6606070A.toInt()
-                groovePaint.strokeWidth = dp(2.2f).toFloat()
-                canvas.drawCircle(cx, cy, r * gap, groovePaint)
-                groovePaint.color = 0x16FFFFFF.toInt()
-                groovePaint.strokeWidth = dp(0.6f).toFloat()
-                canvas.drawCircle(cx, cy, r * (gap + 0.008f), groovePaint)
-                canvas.drawCircle(cx, cy, r * (gap - 0.008f), groovePaint)
-            }
-            // Run-out 收尾
-            groovePaint.color = 0x18FFFFFF.toInt()
-            groovePaint.strokeWidth = dp(0.6f).toFloat()
-            canvas.drawCircle(cx, cy, r * 0.465f, groovePaint)
-
-            // 双高光弧（固定不随盘转）
-            paint.style = Paint.Style.STROKE
-            paint.strokeCap = Paint.Cap.BUTT
-            rect.set(cx - r * 0.73f, cy - r * 0.73f, cx + r * 0.73f, cy + r * 0.73f)
-            paint.color = 0x0CE2EAFF.toInt()
-            paint.strokeWidth = r * 0.38f
-            canvas.drawArc(rect, 202f, 46f, false, paint)
-            paint.color = 0x14EAF0FF.toInt()
-            paint.strokeWidth = r * 0.34f
-            canvas.drawArc(rect, 212f, 26f, false, paint)
-            paint.color = 0x1CF2F6FF.toInt()
-            paint.strokeWidth = r * 0.32f
-            canvas.drawArc(rect, 220f, 10f, false, paint)
-            paint.color = 0x0DE2EAFF.toInt()
-            paint.strokeWidth = r * 0.34f
-            canvas.drawArc(rect, 30f, 30f, false, paint)
-            paint.color = 0x14EAF0FF.toInt()
-            paint.strokeWidth = r * 0.32f
-            canvas.drawArc(rect, 40f, 10f, false, paint)
-        }
-    }
-
-    /** 唱臂总成：底座、配重、J 形臂管、支点关节、唱头壳与唱针。 */
-    private inner class ToneArmView(context: Context) : View(context) {
-        private var angle = -23f
-        private var anim: ValueAnimator? = null
-        private var tremorPhase = 0f
-        private var tremorAnimator: ValueAnimator? = null
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val rect = RectF()
-        private val armPath = Path()
-        private val shadowPath = Path()
-        private val matrix = android.graphics.Matrix()
-        private var baseShader: RadialGradient? = null
-
-        fun setEngaged(engaged: Boolean) {
-            val target = if (engaged) -4f else -23f
-            anim?.cancel()
-            if (MotionTokens.isReduced(context)) {
-                angle = target
-                invalidate()
-                return
-            }
-            anim = ValueAnimator.ofFloat(angle, target).apply {
-                duration = 280L
-                interpolator = DecelerateInterpolator()
-                addUpdateListener {
-                    angle = it.animatedValue as Float
-                    invalidate()
-                }
-                start()
-            }
-            startTremor(engaged)
-        }
-
-        /** 播放时极微幅循轨微颤，仅视觉呼吸。 */
-        private fun startTremor(active: Boolean) {
-            tremorAnimator?.cancel()
-            tremorAnimator = null
-            if (!active || MotionTokens.isReduced(context)) {
-                tremorPhase = 0f
-                invalidate()
-                return
-            }
-            tremorAnimator = ValueAnimator.ofFloat(0f, (Math.PI * 2).toFloat()).apply {
-                duration = 2400L
-                repeatCount = ValueAnimator.INFINITE
-                interpolator = LinearInterpolator()
-                addUpdateListener {
-                    tremorPhase = it.animatedValue as Float
-                    invalidate()
-                }
-                start()
-            }
-        }
-
-        override fun onDetachedFromWindow() {
-            anim?.cancel()
-            tremorAnimator?.cancel()
-            super.onDetachedFromWindow()
-        }
-
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            val px = w * 0.87f
-            val py = h * 0.14f
-            val radius = (w * 0.088f).coerceAtLeast(1f)
-            baseShader = RadialGradient(
-                px - radius * 0.35f, py - radius * 0.35f, radius * 1.6f,
-                intArrayOf(0xFF3A3E4A.toInt(), 0xFF343844.toInt(), 0xFF16181E.toInt()),
-                floatArrayOf(0f, 0.45f, 1f),
-                android.graphics.Shader.TileMode.CLAMP
-            )
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            val px = w * 0.87f
-            val py = h * 0.14f
-            val tremor = if (tremorPhase == 0f) 0f else (0.25f * kotlin.math.sin(tremorPhase.toDouble())).toFloat()
-
-            // ── 静态：休止架 ──
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF2A2E38.toInt()
-            rect.set(w * 0.787f, h * 0.298f, w * 0.823f, h * 0.316f)
-            canvas.drawRoundRect(rect, dp(2f).toFloat(), dp(2f).toFloat(), paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(0.8f).toFloat()
-            paint.color = 0x33FFFFFF.toInt()
-            canvas.drawRoundRect(rect, dp(2f).toFloat(), dp(2f).toFloat(), paint)
-
-            // ── 静态：万向底座 ──
-            val baseR = w * 0.088f
-            paint.style = Paint.Style.FILL
-            paint.shader = baseShader
-            canvas.drawCircle(px, py, baseR, paint)
-            paint.shader = null
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1.2f).toFloat()
-            paint.color = 0x28FFFFFF.toInt()
-            canvas.drawCircle(px, py, baseR, paint)
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF121419.toInt()
-            canvas.drawCircle(px, py, w * 0.062f, paint)
-
-            // ── 旋转部分（含阴影偏移） ──
-            val save = canvas.save()
-            canvas.rotate(angle + tremor, px, py)
-
-            armPath.rewind()
-            armPath.moveTo(w * 0.895f, h * 0.055f)
-            armPath.lineTo(w * 0.870f, h * 0.140f)
-            armPath.lineTo(w * 0.790f, h * 0.380f)
-            armPath.lineTo(w * 0.695f, h * 0.515f)
-
-            // 投影
-            shadowPath.rewind()
-            matrix.reset()
-            matrix.setTranslate(dp(2.5f).toFloat(), dp(3.5f).toFloat())
-            armPath.transform(matrix, shadowPath)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(3.2f).toFloat()
-            paint.color = 0x42000000.toInt()
-            canvas.drawPath(shadowPath, paint)
-
-            // 臂管本体 + 高光芯
-            paint.color = 0xFF9AA0AD.toInt()
-            canvas.drawPath(armPath, paint)
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = 0x66FFFFFF.toInt()
-            canvas.drawPath(armPath, paint)
-
-            // 配重块
-            val cwX = w * 0.892f
-            val cwY = h * 0.065f
-            val cwW = w * 0.044f
-            val cwH = h * 0.078f
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF5B606E.toInt()
-            rect.set(cwX - cwH * 0.5f, cwY - cwW * 0.5f, cwX + cwH * 0.5f, cwY + cwW * 0.5f)
-            canvas.drawRoundRect(rect, dp(3f).toFloat(), dp(3f).toFloat(), paint)
-            paint.color = 0xFFC8CDD8.toInt()
-            rect.set(cwX - cwH * 0.18f, cwY - cwW * 0.5f, cwX + cwH * 0.05f, cwY + cwW * 0.5f)
-            canvas.drawRoundRect(rect, dp(2f).toFloat(), dp(2f).toFloat(), paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = Ds.colors.accent
-            canvas.drawCircle(cwX, cwY, cwW * 0.5f, paint)
-
-            // 支点关节盖
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFFB8BDC9.toInt()
-            canvas.drawCircle(px, py, w * 0.036f, paint)
-            paint.color = 0xFF545966.toInt()
-            canvas.drawCircle(px, py, w * 0.022f, paint)
-            paint.color = 0xFF2A2D36.toInt()
-            canvas.drawCircle(px, py, w * 0.015f, paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = Ds.colors.accent
-            canvas.drawCircle(px, py, w * 0.040f, paint)
-
-            // 唱头壳
-            val hx = w * 0.695f
-            val hy = h * 0.515f
-            val hs = canvas.save()
-            canvas.rotate(37f, hx, hy)
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF23262F.toInt()
-            rect.set(hx - w * 0.016f, hy - h * 0.032f, hx + w * 0.016f, hy + h * 0.032f)
-            canvas.drawRoundRect(rect, dp(2.5f).toFloat(), dp(2.5f).toFloat(), paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = 0xFF8E95A4.toInt()
-            canvas.drawLine(hx - w * 0.016f, hy - h * 0.030f, hx + w * 0.016f, hy - h * 0.030f, paint)
-            // 指托
-            paint.strokeWidth = dp(1.5f).toFloat()
-            paint.color = 0xFFB8BECB.toInt()
-            canvas.drawLine(hx + w * 0.016f, hy, hx + w * 0.030f, hy - h * 0.014f, paint)
-            // 唱针指示块
-            paint.style = Paint.Style.FILL
-            paint.color = Ds.colors.accent
-            rect.set(hx - w * 0.010f, hy + h * 0.022f, hx + w * 0.010f, hy + h * 0.030f)
-            canvas.drawRoundRect(rect, dp(1f).toFloat(), dp(1f).toFloat(), paint)
-            canvas.restoreToCount(hs)
-
-            canvas.restoreToCount(save)
-        }
-    }
-
-    /** 风格 3：复古磁带播放器舞台（注塑外壳 + 纸标贴纸 + 动态卷饼 + 走带细节）。 */
-    private inner class CassetteDeckView(
-        context: Context,
-        private val task: DownloadManager.Task?,
-        private val onlineTitle: String = "",
-        private val onlineCoverUrl: String = ""
-    ) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Ds.display(bold = true)
-            textAlign = Paint.Align.LEFT
-        }
-        private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.LEFT
-        }
-        private val smallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.LEFT
-        }
-        private val bodyRect = RectF()
-        private val stickerRect = RectF()
-        private val winRect = RectF()
-        private val tmpRect = RectF()
-        private val winPath = Path()
-        private val trapPath = Path()
-        private val matrix = android.graphics.Matrix()
-
-        private fun displayTitle(): String =
-            onlineTitle.ifBlank { task?.title.orEmpty().ifBlank { "未命名音频" } }
-
-        private fun displayOwner(): String =
-            task?.owner.orEmpty().ifBlank { if (onlineTitle.isNotBlank()) "B 站音频" else "未知作者" }
-        private var bodyShader: LinearGradient? = null
-        private var bevelShader: LinearGradient? = null
-        private var rotationDeg = 0f
-        private var spinVelocity = 0f
-        private var progress = 0f
-        private var lastFrameNs = 0L
-        private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 1000L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-            addUpdateListener {
-                val now = System.nanoTime()
-                val dt = if (lastFrameNs == 0L) 0.016f else ((now - lastFrameNs) / 1_000_000_000f)
-                    .coerceIn(0f, 0.05f)
-                lastFrameNs = now
-                rotationDeg = (rotationDeg + dt * spinVelocity * 120f) % 360f
-                invalidate()
-            }
-        }
-
-        fun setSpinning(active: Boolean) {
-            if (MotionTokens.isReduced(context)) {
-                spinVelocity = 0f
-                invalidate()
-                return
-            }
-            val target = if (active) 1f else 0f
-            ValueAnimator.ofFloat(spinVelocity, target).apply {
-                duration = 320L
-                interpolator = DecelerateInterpolator()
-                addUpdateListener {
-                    spinVelocity = it.animatedValue as Float
-                    if (spinVelocity > 0.01f) {
-                        if (!animator.isStarted) animator.start()
-                        else if (animator.isPaused) animator.resume()
-                    } else if (animator.isRunning) {
-                        animator.pause()
-                    }
-                    invalidate()
-                }
-                start()
-            }
-        }
-
-        /** 由进度条驱动左右卷饼厚度（面积守恒）。 */
-        fun setProgress(fraction: Float) {
-            progress = fraction.coerceIn(0f, 1f)
-            invalidate()
-        }
-
-        override fun onDetachedFromWindow() {
-            animator.cancel()
-            super.onDetachedFromWindow()
-        }
-
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            val boxW = min(w * 0.90f, dp(328).toFloat())
-            val boxH = boxW * 0.635f
-            bodyShader = LinearGradient(
-                0f, 0f, boxW, boxH,
-                intArrayOf(0xFF272B34.toInt(), 0xFF1B1E25.toInt()),
-                null, android.graphics.Shader.TileMode.CLAMP
-            )
-            bevelShader = LinearGradient(
-                0f, 0f, 0f, boxH,
-                intArrayOf(0x32FFFFFF.toInt(), 0x08FFFFFF.toInt(), 0x44000000.toInt()),
-                floatArrayOf(0f, 0.55f, 1f),
-                android.graphics.Shader.TileMode.CLAMP
-            )
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val boxW = min(width * 0.90f, dp(328).toFloat())
-            val boxH = boxW * 0.635f
-            val left = (width - boxW) / 2f
-            val top = (height - boxH) / 2f
-            bodyRect.set(left, top, left + boxW, top + boxH)
-
-            // ── 叠层投影 ──
-            paint.style = Paint.Style.FILL
-            paint.shader = null
-            paint.color = 0x22000000.toInt()
-            tmpRect.set(bodyRect)
-            tmpRect.offset(0f, dp(3f).toFloat())
-            canvas.drawRoundRect(tmpRect, dp(14f).toFloat(), dp(14f).toFloat(), paint)
-            paint.color = 0x10000000.toInt()
-            tmpRect.offset(0f, dp(3f).toFloat())
-            canvas.drawRoundRect(tmpRect, dp(14f).toFloat(), dp(14f).toFloat(), paint)
-
-            // ── 注塑主壳 ──
-            paint.color = 0xFFFFFFFF.toInt()
-            paint.shader = bodyShader
-            canvas.drawRoundRect(bodyRect, dp(14f).toFloat(), dp(14f).toFloat(), paint)
-            paint.shader = null
-
-            // 内凹台阶
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = 0x33000000.toInt()
-            tmpRect.set(
-                bodyRect.left + boxW * 0.042f, bodyRect.top + boxH * 0.058f,
-                bodyRect.right - boxW * 0.042f, bodyRect.top + boxH * 0.755f
-            )
-            canvas.drawRoundRect(tmpRect, dp(8f).toFloat(), dp(8f).toFloat(), paint)
-            paint.color = 0x18FFFFFF.toInt()
-            tmpRect.offset(0f, dp(1f).toFloat())
-            canvas.drawRoundRect(tmpRect, dp(8f).toFloat(), dp(8f).toFloat(), paint)
-
-            // 顶部倒角高光
-            paint.strokeWidth = dp(1.2f).toFloat()
-            paint.shader = bevelShader
-            tmpRect.set(
-                bodyRect.left + dp(0.7f), bodyRect.top + dp(0.7f),
-                bodyRect.right - dp(0.7f), bodyRect.bottom - dp(0.7f)
-            )
-            canvas.drawRoundRect(tmpRect, dp(13f).toFloat(), dp(13f).toFloat(), paint)
-            paint.shader = null
-
-            // 两侧防滑肋纹
-            paint.strokeWidth = dp(1.2f).toFloat()
-            paint.color = 0x28FFFFFF.toInt()
-            for (i in 0 until 6) {
-                val y = bodyRect.top + boxH * (0.25f + i * 0.08f)
-                canvas.drawLine(
-                    bodyRect.left + boxW * 0.012f, y,
-                    bodyRect.left + boxW * 0.032f, y, paint
-                )
-                canvas.drawLine(
-                    bodyRect.right - boxW * 0.032f, y,
-                    bodyRect.right - boxW * 0.012f, y, paint
-                )
-            }
-
-            // ── 标签贴纸 ──
-            stickerRect.set(
-                bodyRect.left + boxW * 0.075f, bodyRect.top + boxH * 0.088f,
-                bodyRect.right - boxW * 0.075f, bodyRect.top + boxH * 0.720f
-            )
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFFDCD7CB.toInt()
-            canvas.drawRoundRect(stickerRect, dp(6f).toFloat(), dp(6f).toFloat(), paint)
-
-            // 贴纸顶栏：SIDE A 徽标
-            val badgeX = stickerRect.left + boxW * 0.030f
-            val badgeY = stickerRect.top + boxH * 0.014f
-            paint.color = 0xFF1B1C20.toInt()
-            tmpRect.set(badgeX, badgeY, badgeX + dp(14f), badgeY + dp(13f))
-            canvas.drawRoundRect(tmpRect, dp(2f).toFloat(), dp(2f).toFloat(), paint)
-            smallPaint.color = 0xFFFFFFFF.toInt()
-            smallPaint.textSize = dp(9.5f).toFloat()
-            smallPaint.typeface = Ds.body(bold = true)
-            canvas.drawText("A", badgeX + dp(4.5f), badgeY + dp(10f), smallPaint)
-            smallPaint.color = 0x991B1C20.toInt()
-            smallPaint.textSize = dp(8.5f).toFloat()
-            smallPaint.typeface = Ds.body(bold = false)
-            canvas.drawText("SIDE A · HI-FI", badgeX + dp(18f), badgeY + dp(10f), smallPaint)
-
-            // 右上时长
-            smallPaint.color = 0x991B1C20.toInt()
-            smallPaint.textSize = dp(9f).toFloat()
-            val durText = DownloadUiShared.formatDurationMs(task?.durationMs ?: 0L)
-            smallPaint.textAlign = Paint.Align.RIGHT
-            canvas.drawText(durText, stickerRect.right - boxW * 0.030f, badgeY + dp(10f), smallPaint)
-            smallPaint.textAlign = Paint.Align.LEFT
-
-            // 标题导引线
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(0.7f).toFloat()
-            paint.color = 0x241B1C20.toInt()
-            val lineLeft = stickerRect.left + boxW * 0.025f
-            val lineRight = stickerRect.right - boxW * 0.025f
-            val lineY1 = stickerRect.top + boxH * 0.148f
-            val lineY2 = stickerRect.top + boxH * 0.211f
-            canvas.drawLine(lineLeft, lineY1, lineRight, lineY1, paint)
-            canvas.drawLine(lineLeft, lineY2, lineRight, lineY2, paint)
-
-            // 标题
-            titlePaint.color = 0xFF1B1C20.toInt()
-            titlePaint.textSize = dp(13f).toFloat()
-            val titleMax = (lineRight - lineLeft).toInt()
-            val shownTitle = android.text.TextUtils.ellipsize(
-                displayTitle(),
-                android.text.TextPaint(titlePaint),
-                titleMax.toFloat(),
-                android.text.TextUtils.TruncateAt.END
-            ).toString()
-            canvas.drawText(shownTitle, lineLeft, lineY1 - dp(5f), titlePaint)
-
-            // 副标题（UP 主）
-            subPaint.color = 0x9E1B1C20.toInt()
-            subPaint.textSize = dp(10f).toFloat()
-            val shownOwner = android.text.TextUtils.ellipsize(
-                displayOwner(),
-                android.text.TextPaint(subPaint),
-                titleMax.toFloat(),
-                android.text.TextUtils.TruncateAt.END
-            ).toString()
-            canvas.drawText(shownOwner, lineLeft, lineY2 - dp(4f), subPaint)
-
-            // 底部彩色饰带
-            paint.style = Paint.Style.FILL
-            paint.color = Ds.colors.accent
-            tmpRect.set(
-                stickerRect.left, stickerRect.top + boxH * 0.552f,
-                stickerRect.right, stickerRect.top + boxH * 0.596f
-            )
-            canvas.drawRect(tmpRect, paint)
-            paint.color = Ds.colors.cold
-            tmpRect.set(
-                stickerRect.left, stickerRect.top + boxH * 0.604f,
-                stickerRect.right, stickerRect.top + boxH * 0.618f
-            )
-            canvas.drawRect(tmpRect, paint)
-
-            // ── 中央观察窗 ──
-            winRect.set(
-                bodyRect.left + boxW * 0.135f, bodyRect.top + boxH * 0.340f,
-                bodyRect.right - boxW * 0.135f, bodyRect.top + boxH * 0.615f
-            )
-            winPath.rewind()
-            winPath.addRoundRect(winRect, dp(7f).toFloat(), dp(7f).toFloat(), Path.Direction.CW)
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF0D0F13.toInt()
-            canvas.drawRoundRect(winRect, dp(7f).toFloat(), dp(7f).toFloat(), paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1.5f).toFloat()
-            paint.color = 0x88000000.toInt()
-            canvas.drawRoundRect(winRect, dp(7f).toFloat(), dp(7f).toFloat(), paint)
-
-            val winSave = canvas.save()
-            canvas.clipPath(winPath)
-            val leftCx = winRect.left + winRect.width() * 0.30f
-            val rightCx = winRect.left + winRect.width() * 0.70f
-            val reelCy = winRect.centerY()
-            val rHub = boxH * 0.088f
-            val rMax = boxH * 0.235f
-            val p = progress.coerceIn(0.04f, 0.96f)
-            val rHubSq = rHub * rHub
-            val spanSq = rMax * rMax - rHubSq
-            val rLeft = kotlin.math.sqrt(rHubSq + (1f - p) * spanSq)
-            val rRight = kotlin.math.sqrt(rHubSq + p * spanSq)
-
-            drawTapePie(canvas, leftCx, reelCy, rLeft)
-            drawTapePie(canvas, rightCx, reelCy, rRight)
-            drawReel(canvas, leftCx, reelCy, rHub)
-            drawReel(canvas, rightCx, reelCy, rHub)
-
-            // 视窗刻度桥
-            paint.style = Paint.Style.FILL
-            paint.color = 0x441B1E26.toInt()
-            tmpRect.set(
-                winRect.centerX() - boxW * 0.055f, winRect.top + winRect.height() * 0.28f,
-                winRect.centerX() + boxW * 0.055f, winRect.top + winRect.height() * 0.82f
-            )
-            canvas.drawRoundRect(tmpRect, dp(3f).toFloat(), dp(3f).toFloat(), paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(0.8f).toFloat()
-            paint.color = 0x55FFFFFF.toInt()
-            for (i in 0 until 5) {
-                val x = tmpRect.left + dp(3f) + i * dp(4.5f)
-                val hh = if (i == 2) dp(9f) else dp(5f)
-                canvas.drawLine(x, tmpRect.centerY() - hh, x, tmpRect.centerY() + hh, paint)
-            }
-
-            // 亚克力反光
-            paint.style = Paint.Style.FILL
-            paint.color = 0x12FFFFFF.toInt()
-            canvas.save()
-            canvas.rotate(32f, winRect.centerX(), winRect.centerY())
-            tmpRect.set(
-                winRect.centerX() - winRect.width() * 0.5f, winRect.centerY() - winRect.height() * 0.10f,
-                winRect.centerX() + winRect.width() * 0.5f, winRect.centerY() + winRect.height() * 0.02f
-            )
-            canvas.drawRect(tmpRect, paint)
-            canvas.restore()
-            canvas.restoreToCount(winSave)
-
-            // ── 底部磁头区 ──
-            trapPath.rewind()
-            trapPath.moveTo(bodyRect.left + boxW * 0.21f, bodyRect.bottom)
-            trapPath.lineTo(bodyRect.left + boxW * 0.26f, bodyRect.top + boxH * 0.765f)
-            trapPath.lineTo(bodyRect.right - boxW * 0.26f, bodyRect.top + boxH * 0.765f)
-            trapPath.lineTo(bodyRect.right - boxW * 0.21f, bodyRect.bottom)
-            trapPath.close()
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF22262E.toInt()
-            canvas.drawPath(trapPath, paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = 0x20FFFFFF.toInt()
-            canvas.drawPath(trapPath, paint)
-
-            // 定位孔与磁头窗
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF0B0C0F.toInt()
-            canvas.drawCircle(bodyRect.left + boxW * 0.315f, bodyRect.top + boxH * 0.905f, boxH * 0.036f, paint)
-            canvas.drawCircle(bodyRect.right - boxW * 0.315f, bodyRect.top + boxH * 0.905f, boxH * 0.036f, paint)
-            tmpRect.set(
-                bodyRect.left + boxW * 0.400f - boxW * 0.014f, bodyRect.top + boxH * 0.895f - boxH * 0.018f,
-                bodyRect.left + boxW * 0.400f + boxW * 0.014f, bodyRect.top + boxH * 0.895f + boxH * 0.018f
-            )
-            canvas.drawRect(tmpRect, paint)
-            tmpRect.offset(bodyRect.width() * 0.20f, 0f)
-            canvas.drawRect(tmpRect, paint)
-            paint.color = 0xFF0A0B0E.toInt()
-            tmpRect.set(
-                bodyRect.centerX() - boxW * 0.045f, bodyRect.top + boxH * 0.910f,
-                bodyRect.centerX() + boxW * 0.045f, bodyRect.bottom
-            )
-            canvas.drawRect(tmpRect, paint)
-            // 压带海绵
-            paint.color = 0xFFB88A52.toInt()
-            tmpRect.set(
-                bodyRect.centerX() - boxW * 0.020f, bodyRect.top + boxH * 0.930f,
-                bodyRect.centerX() + boxW * 0.020f, bodyRect.top + boxH * 0.955f
-            )
-            canvas.drawRoundRect(tmpRect, dp(1.5f).toFloat(), dp(1.5f).toFloat(), paint)
-
-            // 走带高光微粒
-            if (spinVelocity > 0.05f && !MotionTokens.isReduced(context)) {
-                paint.color = 0x48D4A894.toInt()
-                val y = bodyRect.top + boxH * 0.915f
-                val span = bodyRect.width() * 0.37f
-                val startX = bodyRect.centerX() - span / 2f
-                val shift = ((System.nanoTime() / 1_000_000L) % 600L) / 600f * span
-                for (i in 0 until 4) {
-                    val x = startX + ((shift + i * span / 4f) % span)
-                    canvas.drawCircle(x, y, dp(1.5f).toFloat(), paint)
-                }
-            }
-
-            // ── 五颗十字螺丝 ──
-            drawScrew(canvas, bodyRect.left + boxW * 0.042f, bodyRect.top + boxH * 0.075f, 15f)
-            drawScrew(canvas, bodyRect.right - boxW * 0.042f, bodyRect.top + boxH * 0.075f, 42f)
-            drawScrew(canvas, bodyRect.left + boxW * 0.042f, bodyRect.bottom - boxH * 0.075f, 78f)
-            drawScrew(canvas, bodyRect.right - boxW * 0.042f, bodyRect.bottom - boxH * 0.075f, 110f)
-            drawScrew(canvas, bodyRect.centerX(), bodyRect.bottom - boxH * 0.165f, 28f)
-        }
-
-        private fun drawTapePie(canvas: Canvas, cx: Float, cy: Float, r: Float) {
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF1B1514.toInt()
-            canvas.drawCircle(cx, cy, r, paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = 0x336D564E.toInt()
-            canvas.drawCircle(cx, cy, r, paint)
-            paint.strokeWidth = dp(0.6f).toFloat()
-            paint.color = 0x16FFFFFF.toInt()
-            for (i in 1..3) {
-                canvas.drawCircle(cx, cy, r * (0.62f + i * 0.115f), paint)
-            }
-        }
-
-        private fun drawReel(canvas: Canvas, cx: Float, cy: Float, rHub: Float) {
-            val save = canvas.save()
-            canvas.rotate(rotationDeg, cx, cy)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(2.2f).toFloat()
-            paint.color = 0xFFEAECEF.toInt()
-            canvas.drawCircle(cx, cy, rHub, paint)
-            // 3 扇镂空弧窗
-            paint.strokeWidth = rHub * 0.27f
-            paint.color = 0xFF23262F.toInt()
-            for (i in 0 until 3) {
-                val start = i * 120f + 20f
-                canvas.drawArc(
-                    RectF(cx - rHub * 0.685f, cy - rHub * 0.685f, cx + rHub * 0.685f, cy + rHub * 0.685f),
-                    start, 65f, false, paint
-                )
-            }
-            // 6 颗内啮合梯形齿
-            paint.strokeWidth = dp(2.6f).toFloat()
-            paint.color = 0xFFECEFF4.toInt()
-            for (i in 0 until 6) {
-                val rad = Math.toRadians((i * 60).toDouble())
-                val c = kotlin.math.cos(rad).toFloat()
-                val s = kotlin.math.sin(rad).toFloat()
-                canvas.drawLine(
-                    cx + c * rHub * 0.34f, cy + s * rHub * 0.34f,
-                    cx + c * rHub * 0.78f, cy + s * rHub * 0.78f, paint
-                )
-            }
-            // 中心驱动孔
-            paint.style = Paint.Style.FILL
-            paint.color = 0xFF090A0D.toInt()
-            canvas.drawCircle(cx, cy, rHub * 0.33f, paint)
-            canvas.restoreToCount(save)
-        }
-
-        private fun drawScrew(canvas: Canvas, cx: Float, cy: Float, angleDeg: Float) {
-            paint.style = Paint.Style.FILL
-            paint.color = 0x55000000.toInt()
-            canvas.drawCircle(cx, cy, dp(3.5f).toFloat(), paint)
-            paint.color = 0xFF686E7C.toInt()
-            canvas.drawCircle(cx, cy, dp(2.8f).toFloat(), paint)
-            val save = canvas.save()
-            canvas.rotate(angleDeg, cx, cy)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(1f).toFloat()
-            paint.color = 0x990D0E12.toInt()
-            canvas.drawLine(cx - dp(2f), cy, cx + dp(2f), cy, paint)
-            canvas.drawLine(cx, cy - dp(2f), cx, cy + dp(2f), paint)
-            canvas.restoreToCount(save)
-        }
-    }
-
-    /** 粒子数据（预分配复用，避免动画中分配对象）。 */
-    private class BeatStageParticle(
-        var radius: Float,
-        var angle: Float,
-        var size: Float,
-        var speed: Float,
-        var angularDrift: Float
-    )
-
-    /** 风格 4：声场脉冲核心 + 36 瓣环形频谱 + 径向爆发粒子（无封面）。 */
-    private inner class BeatParticleView(
-        context: Context,
-        private val levelProvider: () -> Pair<Float, Float>
-    ) : View(context) {
-
-        private val particles = Array(72) { i ->
-            if (i < 48) {
-                BeatStageParticle(
-                    radius = 0.22f + (i % 12) * 0.06f,
-                    angle = (i * 360f / 48f) + (i % 5) * 6f,
-                    size = 1.4f + (i % 4) * 0.6f,
-                    speed = 0.65f + (i % 7) * 0.1f,
-                    angularDrift = (-14f + (i % 9) * 3.5f) * 0.0174f
-                )
-            } else {
-                BeatStageParticle(
-                    radius = 0.45f + ((i - 48) % 8) * 0.062f,
-                    angle = ((i - 48) * 360f / 24f) + (i % 3) * 5f,
-                    size = 1.1f + (i % 3) * 0.55f,
-                    speed = 0f,
-                    angularDrift = (-4f + (i % 5) * 2f) * 0.0174f
-                )
-            }
-        }
-
-        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val glowMatrix = android.graphics.Matrix()
-        private val coreMatrix = android.graphics.Matrix()
-        private var glowShader: RadialGradient? = null
-        private var coreShader: RadialGradient? = null
-        private var unitRadius = 1f
-
-        private var active = false
-        private var phase = 0f
-        private var displayBass = 0f
-        private var prevBass = 0f
-        private var lastShockMs = 0L
-        private var lastFrameNs = 0L
-        private val shockProgress = FloatArray(3) { -1f }
-
-        private val ticker = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 1000L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-            addUpdateListener { tick(canvasDt()) }
-        }
-
-        private var pendingDt = 0.016f
-
-        private fun canvasDt(): Float = pendingDt
-
-        fun setActive(running: Boolean) {
-            active = running
-            if (MotionTokens.isReduced(context)) {
-                invalidate()
-                return
-            }
-            if (running) {
-                if (!ticker.isStarted) ticker.start()
-                else if (ticker.isPaused) ticker.resume()
-            } else if (ticker.isRunning) {
-                ticker.pause()
-            }
-            invalidate()
-        }
-
-        override fun onDetachedFromWindow() {
-            ticker.cancel()
-            super.onDetachedFromWindow()
-        }
-
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            val cx = w / 2f
-            val cy = h / 2f
-            unitRadius = min(cx, cy).coerceAtLeast(1f)
-            glowShader = RadialGradient(
-                cx, cy, unitRadius,
-                intArrayOf(0x3BF27D9E.toInt(), 0x167EA6E8.toInt(), 0x00000000.toInt()),
-                floatArrayOf(0f, 0.45f, 1f),
-                android.graphics.Shader.TileMode.CLAMP
-            )
-            coreShader = RadialGradient(
-                cx, cy, unitRadius * 0.25f,
-                intArrayOf(0xFFFFF4F7.toInt(), Ds.colors.accent, 0x00F27D9E),
-                floatArrayOf(0f, 0.45f, 1f),
-                android.graphics.Shader.TileMode.CLAMP
-            )
-        }
-
-        private fun tick(dt: Float) {
-            if (width <= 0 || height <= 0) {
-                invalidate()
-                return
-            }
-            val nowNs = System.nanoTime()
-            val realDt = if (lastFrameNs == 0L) dt else ((nowNs - lastFrameNs) / 1_000_000_000f)
-                .coerceIn(0f, 0.05f)
-            lastFrameNs = nowNs
-            val (level, bassRaw) = if (active) levelProvider() else (0f to 0f)
-
-            // 快攻慢放包络
-            displayBass = if (bassRaw > displayBass) {
-                displayBass * 0.55f + bassRaw * 0.45f
-            } else {
-                displayBass * 0.88f + bassRaw * 0.12f
-            }
-            phase = (phase + realDt * (1.8f + level * 3.5f)) % 1f
-
-            // 鼓点冲击波
-            val nowMs = System.currentTimeMillis()
-            if (bassRaw - prevBass > 0.12f && nowMs - lastShockMs >= 240L) {
-                val slot = shockProgress.indexOfFirst { it < 0f }
-                if (slot >= 0) shockProgress[slot] = 0f
-                lastShockMs = nowMs
-            }
-            prevBass = bassRaw
-            for (i in shockProgress.indices) {
-                if (shockProgress[i] >= 0f) {
-                    shockProgress[i] += realDt / 0.85f
-                    if (shockProgress[i] > 1f) shockProgress[i] = -1f
-                }
-            }
-
-            // 粒子推进
-            val levelNow = if (active) level else 0f
-            for (i in 0 until 48) {
-                val p = particles[i]
-                val dist = realDt * (0.14f + levelNow * 0.42f + displayBass * 0.58f) * p.speed
-                p.radius += dist
-                p.angle += p.angularDrift * realDt * (1f + levelNow) * 57.3f
-                if (p.radius > 0.96f) {
-                    p.radius = 0.22f + (i % 5) * 0.008f
-                    p.angle = (p.angle + 137f) % 360f
-                }
-            }
-            for (i in 48 until 72) {
-                val p = particles[i]
-                p.angle += p.angularDrift * realDt * 57.3f
-            }
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
-            val maxR = min(cx, cy) * 0.48f
-            if (maxR <= 0f) return
-            val (level, _) = if (active) levelProvider() else (0f to 0f)
-            val bass = displayBass
-
-            // 氛围底晕
-            val glowR = maxR * (0.66f + bass * 0.26f)
-            glowShader?.let {
-                glowMatrix.reset()
-                val scale = (glowR / unitRadius).coerceAtLeast(0.001f)
-                glowMatrix.setScale(scale, scale, cx, cy)
-                it.setLocalMatrix(glowMatrix)
-                corePaint.shader = it
-                canvas.drawCircle(cx, cy, glowR, corePaint)
-                corePaint.shader = null
-            }
-
-            // 中心能量核心
-            val coreR = maxR * (0.115f + bass * 0.050f)
-            coreShader?.let {
-                corePaint.shader = it
-                canvas.drawCircle(cx, cy, coreR, corePaint)
-                corePaint.shader = null
-            }
-            corePaint.color = Ds.colors.accent
-            canvas.drawCircle(cx, cy, maxR * 0.042f * (1f + bass * 0.22f), corePaint)
-
-            // 偏振双环
-            ringPaint.color = Ds.colors.accent
-            ringPaint.alpha = 0x73
-            ringPaint.strokeWidth = dp(1.2f).toFloat()
-            canvas.drawCircle(cx, cy, maxR * 0.155f, ringPaint)
-            dotPaint.color = Ds.colors.cold
-            dotPaint.alpha = 0x66
-            for (i in 0 until 24) {
-                val rad = Math.toRadians((i * 15f + phase * 360f).toDouble())
-                val rr = maxR * 0.195f
-                canvas.drawCircle(
-                    cx + (rr * kotlin.math.cos(rad)).toFloat(),
-                    cy + (rr * kotlin.math.sin(rad)).toFloat(),
-                    dp(0.9f).toFloat(), dotPaint
-                )
-            }
-
-            // 36 瓣环形频谱
-            val rBase = maxR * 0.225f
-            for (i in 0 until 36) {
-                val theta = i * (2f * Math.PI / 36f)
-                val waveA = 0.5f + 0.5f * kotlin.math.sin((i * 3f * (2f * Math.PI / 36f) + phase * 6.283f).toFloat())
-                val waveB = 0.5f + 0.5f * kotlin.math.cos((i * 6f * (2f * Math.PI / 36f) - phase * 8.796f).toFloat())
-                val amp = (bass * 0.62f * waveA + level * 0.48f * waveB).coerceIn(0f, 1f)
-                val barLen = maxR * (0.020f + amp * 0.125f)
-                val c = kotlin.math.cos(theta.toFloat())
-                val s = kotlin.math.sin(theta.toFloat())
-                barPaint.color = lerpColor(Ds.colors.accent, Ds.colors.cold, waveB * 0.7f)
-                barPaint.alpha = (110 + amp * 135).toInt().coerceIn(0, 255)
-                barPaint.strokeWidth = dp(2.6f).toFloat()
-                canvas.drawLine(
-                    cx + c * rBase, cy + s * rBase,
-                    cx + c * (rBase + barLen), cy + s * (rBase + barLen), barPaint
-                )
-            }
-
-            // 冲击波
-            for (i in shockProgress.indices) {
-                val prog = shockProgress[i]
-                if (prog < 0f) continue
-                val rr = maxR * (0.18f + prog * 0.68f)
-                ringPaint.color = Ds.colors.accent
-                ringPaint.alpha = ((1f - prog) * 0x78).toInt().coerceIn(0, 255)
-                ringPaint.strokeWidth = dp(2.2f).toFloat() * (1f - prog) + dp(0.6f)
-                canvas.drawCircle(cx, cy, rr, ringPaint)
-            }
-
-            // 爆发粒子 + 拖尾
-            for (i in 0 until 48) {
-                val p = particles[i]
-                val rad = Math.toRadians(p.angle.toDouble())
-                val c = kotlin.math.cos(rad).toFloat()
-                val s = kotlin.math.sin(rad).toFloat()
-                val dist = maxR * p.radius
-                val px = cx + dist * c
-                val py = cy + dist * s
-                val life = ((p.radius - 0.22f) / 0.74f).coerceIn(0f, 1f)
-                val alpha = (kotlin.math.sin(life * Math.PI).toFloat() * (0.42f + level * 0.58f) * 255).toInt()
-                    .coerceIn(0, 255)
-                if (alpha <= 2) continue
-                val size = dp(p.size * (0.85f + bass * 0.55f)).toFloat()
-                val tailLen = (maxR * (0.018f + (level + bass) * 0.055f))
-                    .coerceAtMost((dist - maxR * 0.20f).coerceAtLeast(0f))
-                if (tailLen > 1f) {
-                    barPaint.color = Ds.colors.accent
-                    barPaint.alpha = (alpha * 0.34f).toInt().coerceIn(0, 255)
-                    barPaint.strokeWidth = size * 0.72f
-                    canvas.drawLine(px - c * tailLen, py - s * tailLen, px, py, barPaint)
-                }
-                dotPaint.color = Ds.colors.accent
-                dotPaint.alpha = alpha
-                canvas.drawCircle(px, py, size, dotPaint)
-            }
-
-            // 远景星尘
-            for (i in 48 until 72) {
-                val p = particles[i]
-                val rad = Math.toRadians(p.angle.toDouble())
-                val dist = maxR * p.radius
-                val twinkle = 0.15f + 0.33f * (0.5f + 0.5f * kotlin.math.sin((phase * 6.283f + i).toFloat()))
-                dotPaint.color = if (i % 3 == 0) Ds.colors.cold else Ds.colors.muted
-                dotPaint.alpha = (twinkle * 255).toInt().coerceIn(0, 255)
-                canvas.drawCircle(
-                    cx + dist * kotlin.math.cos(rad).toFloat(),
-                    cy + dist * kotlin.math.sin(rad).toFloat(),
-                    dp(p.size).toFloat(), dotPaint
-                )
-            }
-        }
-    }
 
     /** 音乐时间轴（支持按压与拖拽预览）。 */
     private inner class AudioSeekBar(context: Context) : View(context) {

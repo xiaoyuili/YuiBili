@@ -9,6 +9,48 @@ import org.junit.Test
 class SpaceApiParseTest {
 
     @Test
+    fun followingFeedUsesSeparateTypesAndEncodesCursor() {
+        val first = BiliSpaceApi.followingFeedUrl(false, "")
+        assertTrue(first.contains("/feed/all?type=all&"))
+        assertFalse(first.contains("&offset="))
+        val video = BiliSpaceApi.followingFeedUrl(true, "a+b&c=")
+        assertTrue(video.contains("/feed/all?type=video&"))
+        assertTrue(video.contains("&offset=a%2Bb%26c%3D"))
+    }
+
+    @Test
+    fun followingFeedFiltersAuthorsAndRequiresDirectVideoSubmissions() {
+        with(BiliSpaceApi) {
+            assertFalse(acceptsFollowingAuthor(10L, 10L, null))
+            assertFalse(acceptsFollowingAuthor(11L, 10L, false))
+            assertTrue(acceptsFollowingAuthor(11L, 10L, true))
+            assertTrue(acceptsFollowingType("DYNAMIC_TYPE_FORWARD", "", true, false))
+            assertFalse(acceptsFollowingType("DYNAMIC_TYPE_FORWARD", "MAJOR_TYPE_ARCHIVE", true, true))
+            assertFalse(acceptsFollowingType("DYNAMIC_TYPE_AV", "MAJOR_TYPE_ARCHIVE", true, true))
+            assertTrue(acceptsFollowingType("DYNAMIC_TYPE_AV", "MAJOR_TYPE_ARCHIVE", false, true))
+            assertFalse(acceptsFollowingType("DYNAMIC_TYPE_DRAW", "MAJOR_TYPE_OPUS", false, true))
+            assertFalse(acceptsFollowingType("DYNAMIC_TYPE_LIVE_RCMD", "", false, false))
+            assertFalse(acceptsFollowingType("DYNAMIC_TYPE_WORD", "MAJOR_TYPE_LIVE", false, false))
+            assertFalse(acceptsFollowingType("DYNAMIC_TYPE_AD", "MAJOR_TYPE_ARCHIVE", false, false))
+        }
+    }
+
+    @Test
+    fun followingPageOrdersByOuterTimeAndKeepsAdvancingEmptyPages() {
+        val post = SpaceDynamic(
+            id = "1", kind = DynamicKind.TEXT, authorMid = 1L, authorName = null, authorFace = null,
+            pubTs = 10L, pubTime = null, text = "原文", richNodes = emptyList(), images = emptyList(),
+            video = null, stats = DynamicStats(null, null), isPinned = true, visible = true, jumpUrl = null
+        )
+        val forward = post.copy(id = "2", pubTs = 20L, text = "转发", isPinned = false, original = post)
+        val page = BiliSpaceApi.followingPage(listOf(post, forward, post), "", "a", true)
+        assertEquals(listOf(forward, post), page.items)
+        assertEquals("原文", page.items.first().original?.text)
+        assertTrue(BiliSpaceApi.followingPage(emptyList(), "a", "b", true).hasMore)
+        assertFalse(BiliSpaceApi.followingPage(emptyList(), "a", "a", true).hasMore)
+    }
+
+    @Test
     fun parseAccInfoHandlesLevelVipAndFollowStateSafely() {
         // 关注状态与解析辅助
         assertEquals(FollowState.FOLLOWED, BiliSpaceApi.resolveAccFollowState(isSelf = false, loggedIn = true, hasFollowedField = true, isFollowed = true))
@@ -162,6 +204,8 @@ class SpaceApiParseTest {
     @Test
     fun buildDynamicImageThumbUrlPreservesAspectAndQueryAndSkipsNonBfs() {
         val longPortrait = SpaceImage("https://i0.hdslb.com/bfs/new_dyn/abc.jpg", width = 1000, height = 3200)
+        assertEquals("${longPortrait.url}@720w.webp", SpaceDynamicCardUi.buildDynamicImageThumbUrl(
+            longPortrait.copy(width = 900, height = 1200), singleMode = true))
         assertEquals(
             "https://i0.hdslb.com/bfs/new_dyn/abc.jpg@720w.webp",
             SpaceDynamicCardUi.buildDynamicImageThumbUrl(longPortrait, singleMode = true)

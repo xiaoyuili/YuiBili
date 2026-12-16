@@ -12,13 +12,15 @@ import androidx.dynamicanimation.animation.SpringForce
 import kotlin.math.abs
 
 /**
- * 根页面容器：首页与我的之间左右滑动切换。
+ * 根页面容器：左右滑动切换页面。
  *
- * 两页始终是 VISIBLE，只靠 translationX 把非当前页移出裁剪区。切换可见性会让
+ * 各页始终是 VISIBLE，只靠 translationX 把非当前页移出裁剪区。切换可见性会让
  * GridView 重新布局并回收卡片，封面被清空重载，整页会闪一下。
  */
 class RootPager(context: Context) : FrameLayout(context) {
     var prioritizeHorizontalGestures = false
+    internal var childSwipePage = -1
+    private var childOwnsGesture = false
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val dragSlop = (touchSlop * 0.75f).coerceAtLeast(1f)
@@ -93,8 +95,12 @@ class RootPager(context: Context) : FrameLayout(context) {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // 父容器先于子页收到 MOVE，按落点锁定整段手势，包含切页动画中的露出部分。
+            val child = if (childSwipePage >= 0) getChildAt(childSwipePage) else null
+            childOwnsGesture = child != null && event.x >= child.x && event.x < child.x + child.width
+        }
         if (prioritizeHorizontalGestures && event.actionMasked == MotionEvent.ACTION_DOWN) {
-            // 首页内层分页先接收方向判断，外层“首页/我的”不能提前抢走横滑。
             parent?.requestDisallowInterceptTouchEvent(true)
         }
         return try {
@@ -298,6 +304,7 @@ class RootPager(context: Context) : FrameLayout(context) {
     }
 
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+        if (childOwnsGesture) return false
         if (childCount < 2) return super.onInterceptTouchEvent(event)
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_UP) {
@@ -351,7 +358,7 @@ class RootPager(context: Context) : FrameLayout(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (childCount < 2) return super.onTouchEvent(event)
+        if (childOwnsGesture || childCount < 2) return super.onTouchEvent(event)
         obtainVelocityTracker().addMovement(event)
 
         when (event.actionMasked) {

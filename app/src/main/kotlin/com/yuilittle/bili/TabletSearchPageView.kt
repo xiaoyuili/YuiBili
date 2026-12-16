@@ -11,6 +11,7 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -81,6 +82,7 @@ internal class TabletSearchPageView(
     private lateinit var resultsHost: FrameLayout
     private lateinit var resultsList: ListView
     private lateinit var pgcHeader: LinearLayout
+    private lateinit var pgcCount: TextView
     private lateinit var pgcRow: LinearLayout
     private lateinit var skeletonOverlay: FrameLayout
     private lateinit var stateView: TextView
@@ -489,23 +491,48 @@ internal class TabletSearchPageView(
             visibility = View.GONE
             setPadding(0, dp(2), 0, dp(10))
         }
-        wrap.addView(TextView(activity).apply {
+        val heading = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, 0, dp(8))
+        }
+        heading.addView(TextView(activity).apply {
             text = "番剧与影视"
             textSize = 13.5f
             typeface = Ds.display(bold = true)
             setTextColor(c.text)
-            setPadding(dp(2), 0, 0, dp(8))
         })
-        val hScroll = HorizontalScrollView(activity).apply {
+        pgcCount = TextView(activity).apply {
+            textSize = 12f
+            setTextColor(c.muted)
+            setPadding(dp(6), 0, 0, 0)
+        }
+        heading.addView(pgcCount)
+        wrap.addView(heading)
+        val hScroll = object : HorizontalScrollView(activity) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                // 直接限制分页器，保留中间 ListView 的纵向拦截。
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    filterRow.pager.requestDisallowInterceptTouchEvent(true)
+                }
+                val handled = super.dispatchTouchEvent(event)
+                if (!handled || event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    filterRow.pager.requestDisallowInterceptTouchEvent(false)
+                }
+                return handled
+            }
+        }.apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
         }
         pgcRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        hScroll.addView(pgcRow)
+        hScroll.addView(pgcRow, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        ))
         wrap.addView(hScroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         return wrap
     }
@@ -519,7 +546,8 @@ internal class TabletSearchPageView(
             return
         }
         val c = Ds.colors
-        list.take(8).forEachIndexed { idx, media ->
+        pgcCount.text = "共 ${list.size} 部"
+        list.forEachIndexed { idx, media ->
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL

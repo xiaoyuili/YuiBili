@@ -87,7 +87,8 @@ data class SpaceDynamic(
     val commentOid: String? = null,
     val commentType: Int? = null,
     val supportsDetail: Boolean = false,
-    val authorVerificationType: Int? = null
+    val authorVerificationType: Int? = null,
+    val original: SpaceDynamic? = null
 )
 
 data class DynamicSearchCheckpoint(
@@ -346,6 +347,41 @@ object BiliSpaceApi {
             mainHandler.post { if (!req.cancelled) callback(finalHeader, null) }
         }
         return req
+    }
+
+    internal fun fetchFollowingFeed(
+        videosOnly: Boolean,
+        offset: String,
+        callback: (CursorPage<SpaceDynamic>?, String?) -> Unit
+    ): BiliRequest {
+        val req = BiliRequest()
+        executeSpace(req, onRejected = { callback(null, "请求过于频繁，请稍后再试") }) {
+            try {
+                if (!BiliSessionStore.isLoggedIn()) throw IOException("请先登录后查看关注动态")
+                val cursor = offset.trim()
+                val root = getSpaceJson(followingFeedUrl(videosOnly, cursor), "https://t.bilibili.com/", req)
+                val code = root.optInt("code", -1)
+                if (code == -412) markRisk412()
+                if (code != 0) throw BiliCodeException(code, readableBiliCode(code, root.optString("message")))
+                if (req.cancelled) return@executeSpace
+                val page = parseFollowingFeedPage(root, videosOnly, cursor, currentViewerUid())
+                mainHandler.post { if (!req.cancelled) callback(page, null) }
+            } catch (error: Exception) {
+                mainHandler.post { if (!req.cancelled) callback(null, readableSpaceError(error)) }
+            }
+        }
+        return req
+    }
+
+    internal fun followingFeedUrl(videosOnly: Boolean, offset: String): String {
+        val params = linkedMapOf(
+            "type" to if (videosOnly) "video" else "all",
+            "timezone_offset" to "-480",
+            "platform" to "web",
+            "features" to DYNAMIC_FEATURES
+        )
+        if (offset.isNotEmpty()) params["offset"] = offset
+        return "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?${encodeQuery(params)}"
     }
 
     /** 拉取空间动态分页（cursor/offset 游标驱动）。 */
@@ -1065,16 +1101,73 @@ object BiliSpaceApi {
         return CursorPage(items = items, nextOffset = nextOffset, hasMore = hasMore)
     }
 
-    internal fun parseDynamicItem(obj: JSONObject): SpaceDynamic? {
+    private fun parseFollowingFeedPage(
+        root: JSONObject, videosOnly: Boolean, offset: String, viewerUid: Long
+    ): CursorPage<SpaceDynamic> {
+        val data = root.optJSONObject("data") ?: throw IOException("关注动态数据缺失")
+        val entries = data.optJSONArray("items") ?: JSONArray()
+        val items = ArrayList<SpaceDynamic>(entries.length())
+        for (i in 0 until entries.length()) {
+            val obj = entries.optJSONObject(i) ?: continue
+            val author = obj.optJSONObject("modules")?.optJSONObject("module_author") ?: continue
+            val following = if (author.isNull("following")) null else flag(author, "following")
+            if (!acceptsFollowingAuthor(author.optNullableLong("mid"), viewerUid, following)) continue
+            if (!isFollowingContent(obj, videosOnly)) continue
+            val orig = obj.optJSONObject("orig")
+            if (orig != null && !isFollowingContent(orig, false)) continue
+            val item = parseDynamicItem(obj) ?: continue
+            if (!item.visible || item.kind == DynamicKind.UNKNOWN) continue
+            if (videosOnly && item.video == null) continue
+            items += item
+        }
+        return followingPage(items, offset, data.optSafeString("offset"), flag(data, "has_more"))
+    }
+
+    internal fun acceptsFollowingAuthor(mid: Long?, viewerUid: Long, following: Boolean?): Boolean =
+        mid != null && mid > 0L && mid != viewerUid && following != false
+
+    private fun isFollowingContent(obj: JSONObject, videosOnly: Boolean): Boolean {
+        val modules = obj.optJSONObject("modules") ?: return false
+        if (!obj.isNull("ad_info") || !modules.isNull("module_ad") || !modules.isNull("module_recommend") ||
+            !modules.isNull("module_dispute_ad") || flag(obj, "is_ad") || flag(obj, "is_recommend")) return false
+        val tag = modules.optJSONObject("module_tag")?.optSafeString("text").orEmpty()
+        if (tag.contains("推荐") || tag.contains("广告") || tag.contains("推广")) return false
+        val major = modules.optJSONObject("module_dynamic")?.optJSONObject("major")
+        return acceptsFollowingType(obj.optSafeString("type"), major?.optSafeString("type").orEmpty(),
+            !obj.isNull("orig"), videosOnly)
+    }
+
+    internal fun acceptsFollowingType(type: String, major: String, hasOriginal: Boolean, videosOnly: Boolean): Boolean {
+        if (videosOnly) return type == "DYNAMIC_TYPE_AV" && major == "MAJOR_TYPE_ARCHIVE" && !hasOriginal
+        return when (type) {
+            "DYNAMIC_TYPE_AV" -> major == "MAJOR_TYPE_ARCHIVE"
+            "DYNAMIC_TYPE_WORD", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_ARTICLE", "DYNAMIC_TYPE_FORWARD" ->
+                major.isEmpty() || major == "MAJOR_TYPE_OPUS" || major == "MAJOR_TYPE_DRAW" || major == "MAJOR_TYPE_ARCHIVE"
+            else -> false
+        }
+    }
+
+    internal fun followingPage(
+        items: List<SpaceDynamic>, offset: String, next: String, hasMore: Boolean
+    ): CursorPage<SpaceDynamic> {
+        val cursor = next.takeIf { it.isNotBlank() && it != offset }
+        return CursorPage(items.sortedByDescending { it.pubTs }.distinctBy { it.id }, cursor, hasMore && cursor != null)
+    }
+
+    internal fun parseDynamicItem(obj: JSONObject): SpaceDynamic? = parseDynamicItem(obj, includeOriginal = true)
+
+    private fun parseDynamicItem(obj: JSONObject, includeOriginal: Boolean): SpaceDynamic? {
         val id = obj.optSafeString("id_str").ifBlank {
             obj.optNullableLong("id")?.toString().orEmpty()
         }
         val typeStr = obj.optSafeString("type")
-        // 彻底移除转发动态：列表与解析层直接忽略转发动态条目
-        if (typeStr == "DYNAMIC_TYPE_FORWARD" || (obj.has("orig") && !obj.isNull("orig"))) {
-            return null
-        }
-        val visible = if (obj.has("visible") && !obj.isNull("visible")) obj.optBoolean("visible", true) else true
+        val visible = obj.isNull("visible") || flag(obj, "visible")
+        val isForward = typeStr == "DYNAMIC_TYPE_FORWARD" || !obj.isNull("orig")
+        val original = if (includeOriginal && visible && isForward) {
+            obj.optJSONObject("orig")?.takeIf { it.has("modules") }
+                ?.let { parseDynamicItem(it, includeOriginal = false) }
+                ?.takeIf { it.visible && it.kind != DynamicKind.UNKNOWN }
+        } else null
         val modules = obj.optJSONObject("modules") ?: JSONObject()
 
         val basic = obj.optJSONObject("basic")
@@ -1215,7 +1308,7 @@ object BiliSpaceApi {
             }
         }
 
-        val isPureVideo = kind == DynamicKind.VIDEO && text.isBlank() && opusTitle.isNullOrBlank() && images.isEmpty()
+        val isPureVideo = !isForward && kind == DynamicKind.VIDEO && text.isBlank() && opusTitle.isNullOrBlank() && images.isEmpty()
         val resolvedId = id.ifBlank { "${authorMid ?: 0}_${pubTs ?: 0}_${text.hashCode()}" }
         // 若接口返回了 comment_id_str / comment_type 则直接透传；无 basic 时：纯视频归属 type=1(aid)，其余（图文/文字/配文引用视频）兜底 type=17(dynamicId)。
         val resolvedCommentOid = rawCommentOid ?: when {
@@ -1248,7 +1341,8 @@ object BiliSpaceApi {
             title = opusTitle,
             commentOid = resolvedCommentOid,
             commentType = resolvedCommentType,
-            supportsDetail = supportsDynamicDetail
+            supportsDetail = supportsDynamicDetail,
+            original = original
         )
     }
 

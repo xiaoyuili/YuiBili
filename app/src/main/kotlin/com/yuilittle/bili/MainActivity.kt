@@ -36,7 +36,7 @@ class MainActivity : Activity() {
     private var bottomNavigation: FrostedBottomNavigation? = null
     private var tabletRail: TabletRailNav? = null
     private var tabletStage: TabletVerticalStage? = null
-    private val pages = arrayOfNulls<View>(2)
+    private val pages = arrayOfNulls<View>(PROFILE + 1)
     private var restoredAccountSection: String? = null
     private var restoredLoginTab = -1
     private var currentPage = HOME
@@ -80,14 +80,18 @@ class MainActivity : Activity() {
         // rotation or process recreation with saved state) keeps the visible feed.
         refreshOnEntry = savedInstanceState == null
         restoredHomeState = savedInstanceState?.getBundle(STATE_HOME) ?: savedInstanceState
+        val destination = consumeDestination(intent)
         currentPage = savedInstanceState?.getInt(STATE_CURRENT_PAGE, HOME)?.coerceIn(HOME, PROFILE)
-            ?: destinationFor(intent) ?: HOME
+            ?: destination ?: HOME
         currentTabletDest = savedInstanceState?.getInt(STATE_TABLET_DEST, TabletRailNav.DEST_HOME)
             ?.coerceIn(0, TabletRailNav.DEST_COUNT - 1)
-            ?: if (destinationFor(intent) == PROFILE) TabletRailNav.DEST_PROFILE else TabletRailNav.DEST_HOME
+            ?: if (destination == PROFILE) TabletRailNav.DEST_PROFILE else TabletRailNav.DEST_HOME
         restoredAccountSection = savedInstanceState?.getString(STATE_ACCOUNT_SECTION)
         restoredLoginTab = savedInstanceState?.getInt(STATE_LOGIN_TAB, -1) ?: -1
-        if (savedInstanceState != null && savedInstanceState.getBoolean(STATE_ACCOUNT_VISIBLE)) {
+        if (destination == HOME) {
+            currentPage = HOME
+            currentTabletDest = TabletRailNav.DEST_HOME
+        } else if (savedInstanceState != null && savedInstanceState.getBoolean(STATE_ACCOUNT_VISIBLE)) {
             currentPage = PROFILE
             currentTabletDest = TabletRailNav.DEST_PROFILE
         }
@@ -105,7 +109,13 @@ class MainActivity : Activity() {
             }
             val rail = TabletRailNav(
                 context = this,
-                onSelectDestination = { dest -> showTabletDestination(dest, animate = true) },
+                onSelectDestination = { dest ->
+                    if (dest == TabletRailNav.DEST_FOLLOWING && currentTabletDest == dest) {
+                        (tabletStage?.getPage(dest) as? FollowingFeedView)?.scrollToTop()
+                    } else {
+                        showTabletDestination(dest, animate = true)
+                    }
+                },
                 onToggleTheme = { _, dark -> toggleDarkModeFromRail(dark) }
             )
             tabletRail = rail
@@ -154,7 +164,7 @@ class MainActivity : Activity() {
         }
 
         // 手机端：保持原左右滑动 RootPager + 悬浮底部胶囊导航
-        val pager = RootPager(this)
+        val pager = RootPager(this).apply { childSwipePage = FOLLOWING }
         pageHost = pager
         pager.setOnPageSelectedListener { index ->
             currentPage = index
@@ -178,15 +188,15 @@ class MainActivity : Activity() {
 
         val dock = FrostedBottomNavigation(this).apply {
             setOnDestinationSelectedListener { destination -> showPage(destination) }
-            // 已在首页时再点「首页」：快速平滑回顶（不再切页）
             setOnDestinationReselectedListener { destination ->
-                if (destination == HOME && currentPage == HOME) {
-                    (pages[HOME] as? HomeFeedView)?.scrollToTop()
+                when (destination) {
+                    HOME -> (pages[HOME] as? HomeFeedView)?.scrollToTop()
+                    FOLLOWING -> (pages[FOLLOWING] as? FollowingFeedView)?.scrollToTop()
                 }
             }
         }
         bottomNavigation = dock
-        val dockWidth = minOf(dp(208), resources.displayMetrics.widthPixels - dp(48))
+        val dockWidth = minOf(dp(280), resources.displayMetrics.widthPixels - dp(48))
         root.addView(
             dock,
             FrameLayout.LayoutParams(
@@ -243,6 +253,7 @@ class MainActivity : Activity() {
                 showTabletDestination(scope.parentDestination, animate = true)
             }
         }
+        TabletRailNav.DEST_FOLLOWING -> FollowingFeedView(this)
         TabletRailNav.DEST_DOWNLOADS -> DownloadPageView(this, initialTab = DownloadPageView.TAB_VIDEO, onClose = null)
         TabletRailNav.DEST_FAVORITES -> TabletFavoritesPageView(this, restoredFavorites.also { restoredFavorites = null })
         TabletRailNav.DEST_HISTORY -> TabletHistoryPageView(this, restoredHistory.also { restoredHistory = null }) {
@@ -301,7 +312,8 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        destinationFor(intent)?.let { dest ->
+        consumeDestination(intent)?.let { dest ->
+            if (dest == HOME && builtAsTablet && currentTabletDest == TabletRailNav.DEST_HOME) return
             if (builtAsTablet) {
                 showTabletDestination(
                     if (dest == PROFILE) TabletRailNav.DEST_PROFILE else TabletRailNav.DEST_HOME,
@@ -340,7 +352,11 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun destinationFor(intent: Intent): Int? = when {
+    private fun consumeDestination(intent: Intent): Int? = when {
+        intent.getBooleanExtra(EXTRA_RETURN_HOME, false) -> {
+            intent.removeExtra(EXTRA_RETURN_HOME)
+            HOME
+        }
         intent.getBooleanExtra(EXTRA_SWITCH_TO_ACCOUNT, false) -> PROFILE
         else -> null
     }
@@ -351,6 +367,8 @@ class MainActivity : Activity() {
                 ?.setActive(resumed && currentTabletDest == TabletRailNav.DEST_HOME)
             (tabletStage?.getPage(TabletRailNav.DEST_PROFILE) as? AccountPageView)
                 ?.setActive(resumed && currentTabletDest == TabletRailNav.DEST_PROFILE)
+            (tabletStage?.getPage(TabletRailNav.DEST_FOLLOWING) as? FollowingFeedView)
+                ?.setActive(resumed && currentTabletDest == TabletRailNav.DEST_FOLLOWING)
             (tabletStage?.getPage(TabletRailNav.DEST_DOWNLOADS) as? DownloadPageView)
                 ?.setActive(resumed && currentTabletDest == TabletRailNav.DEST_DOWNLOADS)
             (tabletStage?.getPage(TabletRailNav.DEST_HISTORY) as? TabletHistoryPageView)
@@ -367,6 +385,7 @@ class MainActivity : Activity() {
             return
         }
         (pages[HOME] as? HomeFeedView)?.setActive(resumed && currentPage == HOME)
+        (pages[FOLLOWING] as? FollowingFeedView)?.setActive(resumed && currentPage == FOLLOWING)
         (pages[PROFILE] as? AccountPageView)?.setActive(resumed && currentPage == PROFILE)
     }
 
@@ -512,6 +531,7 @@ class MainActivity : Activity() {
 
     private fun createRootPage(index: Int): View = when (index) {
         HOME -> HomeFeedView(this, refreshOnEntry, restoredHomeState).also { restoredHomeState = null }
+        FOLLOWING -> FollowingFeedView(this)
         else -> createAccountPage()
     }
 
@@ -774,15 +794,27 @@ class MainActivity : Activity() {
 
     private fun pageDescription(index: Int): String = when (index) {
         HOME -> "首页"
+        FOLLOWING -> "动态"
         else -> "我的"
     }
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density + 0.5f).toInt()
 
-    private companion object {
+    internal companion object {
+        private const val EXTRA_RETURN_HOME = "main_return_home"
+
+        internal fun returnHome(context: android.content.Context) {
+            context.startActivity(Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(EXTRA_RETURN_HOME, true)
+            })
+        }
+
         const val HOME = 0
-        const val PROFILE = 1
+        const val FOLLOWING = 1
+        const val PROFILE = 2
         const val STATE_LOGIN_TAB = "account_login_tab"
         const val STATE_ACCOUNT_SECTION = "account_section"
         const val STATE_ACCOUNT_VISIBLE = "account_visible"

@@ -74,8 +74,9 @@ internal class TabletVerticalStage(context: Context) : FrameLayout(context) {
             return
         }
 
-        // 方向：向下切页（index > prevIndex）新页从下方滑入，旧页向上滑出；反之从上方滑入
-        val direction = if (index > prevIndex) 1f else -1f
+        // 动态的持久化编号追加在末尾，侧栏位置在首页搜索和下载之间。
+        fun railOrder(dest: Int) = if (dest == TabletRailNav.DEST_FOLLOWING) 1.5f else dest.toFloat()
+        val direction = if (railOrder(index) > railOrder(prevIndex)) 1f else -1f
         val travel = minOf(height.toFloat() * 0.28f, context.dp(180).toFloat())
 
         outgoingView = fromView

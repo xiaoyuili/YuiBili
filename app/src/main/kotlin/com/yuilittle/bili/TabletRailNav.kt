@@ -13,7 +13,7 @@ import android.widget.TextView
 /**
  * 平板端左侧固定导航栏（Navigation Rail，78dp 宽）：
  * - 顶部：粉色 YuiBili 品牌 Logo；
- * - 主导航区：首页 / 下载 / 收藏 / 历史记录；
+ * - 主导航区：首页 / 动态 / 下载 / 收藏 / 历史记录；
  * - 底部锚定区：日夜切换与「我的」。
  */
 internal class TabletRailNav(
@@ -32,7 +32,8 @@ internal class TabletRailNav(
         const val DEST_PROFILE = 5
         const val DEST_HISTORY_SEARCH = 6
         const val DEST_FAVORITES_SEARCH = 7
-        const val DEST_COUNT = 8
+        const val DEST_FOLLOWING = 8
+        const val DEST_COUNT = 9
     }
 
     private var selectedDest = DEST_HOME
@@ -71,6 +72,7 @@ internal class TabletRailNav(
         }
 
         addNavItem(DEST_HOME, RailItemView.KIND_HOME, "首页", topDp = 0, host = primary)
+        addNavItem(DEST_FOLLOWING, RailItemView.KIND_FOLLOWING, "动态", host = primary)
         addNavItem(DEST_DOWNLOADS, RailItemView.KIND_DOWNLOAD, "下载", host = primary)
         addNavItem(DEST_FAVORITES, RailItemView.KIND_FAVORITE, "收藏", host = primary)
         addNavItem(DEST_HISTORY, RailItemView.KIND_HISTORY, "历史", host = primary)
@@ -123,6 +125,7 @@ internal class TabletRailNav(
 
         companion object {
             const val KIND_HOME = 0
+            const val KIND_FOLLOWING = 1
             const val KIND_DOWNLOAD = 2
             const val KIND_FAVORITE = 3
             const val KIND_HISTORY = 4
@@ -210,6 +213,7 @@ internal class TabletRailNav(
                     canvas.drawPath(path, paint)
                     canvas.drawLine(cx, floor - 3.2f * d, cx, floor, paint)
                 }
+                RailItemView.KIND_FOLLOWING -> drawFollowingIcon(canvas, paint, cx, cy, d * 0.92f)
                 RailItemView.KIND_DOWNLOAD -> {
                     canvas.drawLine(cx, cy - 6.0f * d, cx, cy + 2.4f * d, paint)
                     path.rewind()
