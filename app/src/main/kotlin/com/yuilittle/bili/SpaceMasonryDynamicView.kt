@@ -7,6 +7,9 @@ import android.widget.OverScroller
 import android.widget.LinearLayout
 import android.widget.ScrollView
 
+internal fun masonryFooterVisible(waitForPlacement: Boolean, placed: Int, total: Int): Boolean =
+    !waitForPlacement || (total > 0 && placed == total)
+
 /** 双列瀑布流。每列只挂载连续的一段卡片，首尾用 padding 保持滚动范围。 */
 internal class SpaceMasonryDynamicView(
     private val activity: Activity,
@@ -26,6 +29,7 @@ internal class SpaceMasonryDynamicView(
     private val lanes = mutableListOf<Lane>()
     private val row = LinearLayout(activity).apply { isBaselineAligned = false }
     private val footerHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private var waitForPlacement = false
     private var items: List<SpaceDynamic> = emptyList()
     private var highlight = ""
     private lateinit var openDetail: (SpaceDynamic) -> Unit
@@ -62,9 +66,15 @@ internal class SpaceMasonryDynamicView(
         }
     }
 
-    fun setFooter(footer: View) {
+    fun setFooter(footer: View, waitForPlacement: Boolean = false) {
+        this.waitForPlacement = waitForPlacement
         footerHost.removeAllViews()
         footerHost.addView(footer, LinearLayout.LayoutParams(-1, -2))
+        syncFooter()
+    }
+
+    private fun syncFooter() {
+        footerHost.visibility = if (masonryFooterVisible(waitForPlacement, placed, items.size)) VISIBLE else GONE
     }
 
     private inner class Lane {
@@ -155,6 +165,7 @@ internal class SpaceMasonryDynamicView(
     ) {
         if (forceRebuild || items.size < placed || highlightKeyword != highlight) resetWindow()
         this.items = items
+        syncFooter()
         highlight = highlightKeyword
         openDetail = onOpenDetail
         openVideo = onOpenVideo
@@ -167,6 +178,7 @@ internal class SpaceMasonryDynamicView(
         removeCallbacks(frame)
         scheduled = false
         placed = 0
+        syncFooter()
         dispatched = -1
         lanes.forEach { it.reset() }
         scrollTo(0, 0)
@@ -294,6 +306,7 @@ internal class SpaceMasonryDynamicView(
             placed < items.size && shorter.extent < to -> {
                 shorter.append(placed)
                 placed++
+                if (placed == items.size) syncFooter()
             }
             else -> return false
         }

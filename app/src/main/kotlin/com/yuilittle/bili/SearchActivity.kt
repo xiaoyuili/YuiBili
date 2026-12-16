@@ -26,7 +26,6 @@ import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -34,8 +33,8 @@ import android.widget.TextView
 
 /**
  * Search is a two-stage surface within one activity: entry/typing -> results.
- * This keeps result back-navigation inside search rather than losing the query
- * and jumping to home. The home search field is the shared element for entry
+ * Back from results restores the empty search entry with history.
+ * The home search field is the shared element for entry
  * and return, so the surface expands and collapses from the original position.
  */
 class SearchActivity : Activity() {
@@ -49,7 +48,7 @@ class SearchActivity : Activity() {
     private lateinit var contentHost: FrameLayout
     private lateinit var resultAdapter: SearchVideoAdapter
     private lateinit var pgcHeader: LinearLayout
-    private lateinit var pgcRow: LinearLayout
+    private lateinit var pgcRow: PgcHorizontalWindow
     private var pgcRequestGeneration = 0
     /** 首屏聚合：UGC 与 PGC 全部落定（或 PGC 超过宽限窗）后才一次性提交。 */
     private var firstScreen: FirstScreen? = null
@@ -766,35 +765,24 @@ class SearchActivity : Activity() {
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         header.addView(titleRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        val scroller = object : HorizontalScrollView(this@SearchActivity) {
+        pgcRow = object : PgcHorizontalWindow(
+            this@SearchActivity, cardWidth = dp(106), gap = dp(8),
+            inset = dp(VideoCardUi.CARD_SHADOW_INSET_DP), bottomInset = dp(4), trailingGap = dp(8),
+            createCard = ::createPgcCard
+        ) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN && canScrollHorizontally(1)) {
                     filterBar.pager.requestDisallowInterceptTouchEvent(true)
                 }
                 return super.dispatchTouchEvent(event)
             }
-        }.apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isFillViewport = false
         }
-        pgcRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(VideoCardUi.CARD_SHADOW_INSET_DP), 0, dp(VideoCardUi.CARD_SHADOW_INSET_DP), dp(4))
-        }
-        scroller.addView(pgcRow, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
-        header.addView(scroller, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        header.addView(pgcRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         return header
     }
 
     private fun clearPgcHeader() {
-        for (i in 0 until pgcRow.childCount) {
-            (pgcRow.getChildAt(i).tag as? PgcCardHolder)?.let { CoverLoader.clear(it.cover) }
-        }
-        pgcRow.removeAllViews()
+        pgcRow.submit(emptyList())
         pgcHeader.visibility = View.GONE
     }
 
@@ -933,19 +921,14 @@ class SearchActivity : Activity() {
     }
 
     private fun renderPgcHeader(items: List<PgcMedia>) {
-        clearPgcHeader()
-        if (items.isEmpty()) return
+        if (items.isEmpty()) return clearPgcHeader()
         pgcHeader.findViewById<TextView>(PGC_COUNT_TITLE_ID)?.text = "共 ${items.size} 部"
-        for (media in items) {
-            pgcRow.addView(createPgcCard(media), LinearLayout.LayoutParams(dp(106), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = dp(8)
-            })
-        }
+        pgcRow.submit(items)
         pgcHeader.visibility = View.VISIBLE
     }
 
-    private fun createPgcCard(media: PgcMedia): LinearLayout {
-        val card = LinearLayout(this).apply {
+    private fun createPgcCard(media: PgcMedia): PgcCard {
+        val card = PgcCard(this).apply {
             orientation = LinearLayout.VERTICAL
             background = Ds.card(this@SearchActivity, Ds.colors.surface,
                 if (Theme.isDark) Ds.colors.lineSoft else Ds.colors.line, Ds.Radius.hairline)
@@ -961,7 +944,7 @@ class SearchActivity : Activity() {
             }
         }
         val coverFrame = FrameLayout(this).apply { setBackgroundColor(Ds.colors.cover) }
-        val cover = android.widget.ImageView(this).apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP }
+        val cover = card.cover.apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP }
         coverFrame.addView(cover, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(141)))
         // 类型角标
         if (media.typeName.isNotBlank()) {
@@ -1020,13 +1003,10 @@ class SearchActivity : Activity() {
             includeFontPadding = false
             setPadding(dp(7), 0, dp(7), dp(5))
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        card.tag = PgcCardHolder(cover)
         // PGC 海报多为竖版，禁用 1c 裁剪，按原比例完整显示
         CoverLoader.load(cover, media.cover, cropThumb = false, thumbEdge = 384)
         return card
     }
-
-    private class PgcCardHolder(val cover: android.widget.ImageView)
 
     private fun loadNextSearchPage() {
         if (!showingResultPage || searchInProgress || loadingNextPage || searchEndReached || currentSearchKeyword.isBlank()) return
@@ -1160,10 +1140,11 @@ class SearchActivity : Activity() {
 
     private fun resetToSearchEntry() {
         clearResults(resetTabs = true)
+        lastPgcKeyword = ""
+        lastPgcItems = emptyList()
+        input.setText("")
+        idleScroll.scrollTo(0, 0)
         input.requestFocus()
-        input.setSelection(input.text.length)
-        showSearchHistory()
-        requestSuggestions(input.text.toString().trim())
     }
 
     private fun collapseToHome() {

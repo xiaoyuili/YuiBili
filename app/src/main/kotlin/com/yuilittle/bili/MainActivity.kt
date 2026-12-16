@@ -89,6 +89,7 @@ class MainActivity : Activity() {
         restoredAccountSection = savedInstanceState?.getString(STATE_ACCOUNT_SECTION)
         restoredLoginTab = savedInstanceState?.getInt(STATE_LOGIN_TAB, -1) ?: -1
         if (destination == HOME) {
+            restoredSearches.remove(currentTabletDest)
             currentPage = HOME
             currentTabletDest = TabletRailNav.DEST_HOME
         } else if (savedInstanceState != null && savedInstanceState.getBoolean(STATE_ACCOUNT_VISIBLE)) {
@@ -235,6 +236,11 @@ class MainActivity : Activity() {
     private fun showTabletDestination(dest: Int, animate: Boolean) {
         themeRevealCleanup?.invoke()
         val stage = tabletStage ?: return
+        val scope = tabletSearchScope(currentTabletDest)
+        if (scope != null && (dest == scope.parentDestination || dest == TabletRailNav.DEST_HOME)) {
+            (stage.getPage(currentTabletDest) as? TabletSearchPageView)?.resetToSearchEntry()
+            retainedTabletState = null
+        }
         currentTabletDest = dest.coerceIn(0, TabletRailNav.DEST_COUNT - 1)
         tabletRail?.setSelectedDestination(currentTabletDest)
         stage.showPage(currentTabletDest, { createTabletPage(currentTabletDest) }, animate = animate)

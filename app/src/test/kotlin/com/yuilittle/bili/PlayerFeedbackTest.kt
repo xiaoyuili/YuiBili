@@ -19,6 +19,18 @@ class PlayerFeedbackTest {
         }
     }
 
+    @Test fun episodeSheetReversesThousandEntriesAndKeepsOriginalNumbers() {
+        val order = EpisodeSheetOrder(1000)
+        assertEquals(0, order.sourceIndex(0))
+        order.toggle()
+        assertEquals(999, order.sourceIndex(0))
+        assertEquals(122, order.sourceIndex(877))
+        assertEquals(0, order.sourceIndex(999))
+        order.toggle()
+        assertEquals(122, order.sourceIndex(122))
+        assertEquals(999, order.sourceIndex(999))
+    }
+
     @Test fun queueMatchesExactPartAndCidlessFavorites() {
         assertEquals(1, episodes.playingIndex("one", 1, 102))
         assertEquals(-1, episodes.playingIndex("one", 1, 999))

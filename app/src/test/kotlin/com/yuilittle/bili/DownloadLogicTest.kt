@@ -28,6 +28,60 @@ class DownloadLogicTest {
         }
 
     @Test
+    fun favoriteSnapshotKeepsMissingCidAndRemapsStartAfterInvalidEntries() {
+        val first = ep(1, 10L).copy(cid = 0L, owner = "UP")
+        val last = ep(3, 30L).copy(charge = true)
+        val entries = mutableListOf(first, ep(2, 20L).copy(bvid = ""), last)
+        val source = FavoritePlayback(8L, "收藏", entries, 2, 1234L)
+        val snapshot = FavoritePlaybackLauncher.normalized(source)
+        assertEquals(source.copy(entries = listOf(first, last), startIndex = 1), snapshot)
+        assertEquals(snapshot, FavoritePlaybackLauncher.normalized(source.copy(startIndex = Int.MAX_VALUE)))
+        assertNull(FavoritePlaybackLauncher.normalized(source.copy(entries = listOf(entries[1]))))
+        entries.clear()
+        assertEquals(listOf(first, last), snapshot?.entries)
+    }
+
+    @Test
+    fun mediaBatchKeepsFirstSelectedEpisodeAndRejectsInvalidOrPaidItems() {
+        val video = VideoItem("BV1", "分集", "UP", "", 0L, 70, "", cid = 10L)
+        val first = DownloadManager.MediaEntry(video, 7)
+        val second = DownloadManager.MediaEntry(video.copy(cid = 20L), 2)
+        val entries = listOf(first, first.copy(episodeNo = 8), second,
+            first.copy(item = video.copy(cid = 0L)), first.copy(item = video.copy(cid = 30L, charge = true)),
+            first.copy(item = video.copy(cid = 40L, bvid = "")))
+        for (quality in listOf(null, DownloadQuality(80, "1080P", "", false))) {
+            assertEquals(listOf(first, second), DownloadManager.newMediaEntries(emptyList(), entries, "parts-BV1", quality))
+        }
+    }
+
+    @Test
+    fun mediaBatchDeduplicatesActiveTransfersAcrossGroupsAndCompletedWithinGroup() {
+        val quality = DownloadQuality(80, "1080P", "", false)
+        val video = VideoItem("BV1", "标题", "UP", "", 0L, 70, "", cid = 10L)
+        val selection = listOf(DownloadManager.MediaEntry(video, 1))
+        val existing = task(1, 1, 0).apply {
+            bvid = video.bvid
+            cid = video.cid
+            this.quality = quality.qn
+            groupId = "season-1"
+            state = DownloadManager.STATE_PAUSED
+        }
+        fun fresh(group: String, q: DownloadQuality?) =
+            DownloadManager.newMediaEntries(listOf(existing), selection, group, q)
+        assertTrue(fresh("fav-1", quality).isEmpty())
+        assertEquals(selection, fresh("fav-1", quality.copy(qn = 64)))
+        assertEquals(selection, fresh("season-1", null))
+        existing.state = DownloadManager.STATE_COMPLETED
+        assertTrue(fresh("season-1", quality).isEmpty())
+        assertEquals(selection, fresh("fav-1", quality))
+        existing.type = DownloadManager.TYPE_AUDIO
+        assertTrue(fresh("season-1", null).isEmpty())
+        assertEquals(selection, fresh("fav-1", null))
+        existing.state = DownloadManager.STATE_FAILED
+        assertTrue(fresh("fav-1", null).isEmpty())
+    }
+
+    @Test
     fun sortEpisodesOrdersByPublishedAt() {
         val list = listOf(
             ep(1, 2000L),

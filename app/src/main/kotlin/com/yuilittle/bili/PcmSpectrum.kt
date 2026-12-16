@@ -13,6 +13,7 @@ private const val BANDS = 32
 
 internal class PcmSpectrum {
     @Volatile private var session: Session? = null
+    val enabled get() = session != null
 
     fun setEnabled(enabled: Boolean) {
         if (enabled == (session != null)) return

@@ -2,6 +2,8 @@ package com.yuilittle.bili
 
 import android.content.Context
 import android.content.Intent
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 收藏夹「播放全部」队列：只在从收藏夹播放全部进入时携带。
@@ -17,70 +19,73 @@ internal data class FavoritePlayback(
 )
 
 internal object FavoritePlaybackLauncher {
-    private const val EXTRA_FOLDER_ID = "fav_play_folder_id"
-    private const val EXTRA_FOLDER_NAME = "fav_play_folder_name"
-    private const val EXTRA_START_INDEX = "fav_play_start_index"
-    private const val EXTRA_START_MS = "fav_play_start_ms"
-    private const val EXTRA_COUNT = "fav_play_count"
-    private const val EXTRA_PREFIX = "fav_play_ep_"
+    private const val EXTRA_KEY = "fav_play_key"
+
+    internal fun normalized(playback: FavoritePlayback): FavoritePlayback? {
+        // 收藏接口经常省略 cid，播放或下载时再补全。
+        var start = 0
+        val entries = playback.entries.filterIndexed { index, ep ->
+            val valid = ep.bvid.isNotBlank()
+            if (valid && index < playback.startIndex) start++
+            valid
+        }
+        if (entries.isEmpty()) return null
+        return playback.copy(
+            entries = entries, startIndex = start.coerceAtMost(entries.lastIndex),
+            startPositionMs = playback.startPositionMs.coerceAtLeast(0L)
+        )
+    }
 
     fun intent(context: Context, playback: FavoritePlayback): Intent =
         Intent(context, VideoDetailActivity::class.java).apply {
-            writeTo(this, playback)
+            val snapshot = normalized(playback) ?: return@apply
+            val entry = snapshot.entries[snapshot.startIndex]
+            // 缓存失效时，仍可用普通播放入口打开起始视频。
+            putExtra(VideoDetailActivity.EXTRA_BVID, entry.bvid.takeIf { it.length <= 64 })
+            putExtra(VideoDetailActivity.EXTRA_AID, entry.aid)
+            putExtra(VideoDetailActivity.EXTRA_CID, entry.cid)
+            putExtra(EXTRA_KEY, LaunchPayloads.put(context, snapshot) { toJson(it).toString() })
         }
 
-    /** 把收藏夹队列写入任意 Intent（播放页、下载页共用）。 */
-    fun writeTo(intent: Intent, playback: FavoritePlayback) {
-        intent.putExtra(EXTRA_FOLDER_ID, playback.folderId)
-        intent.putExtra(EXTRA_FOLDER_NAME, playback.folderName)
-        intent.putExtra(EXTRA_START_INDEX, playback.startIndex)
-        intent.putExtra(EXTRA_START_MS, playback.startPositionMs)
-        val entries = playback.entries
-        intent.putExtra(EXTRA_COUNT, entries.size)
-        entries.forEachIndexed { index, ep ->
-            intent.putExtra(EXTRA_PREFIX + index + "_bvid", ep.bvid)
-            intent.putExtra(EXTRA_PREFIX + index + "_aid", ep.aid)
-            intent.putExtra(EXTRA_PREFIX + index + "_cid", ep.cid)
-            intent.putExtra(EXTRA_PREFIX + index + "_title", ep.title)
-            intent.putExtra(EXTRA_PREFIX + index + "_duration", ep.duration)
-            intent.putExtra(EXTRA_PREFIX + index + "_cover", ep.cover)
-            intent.putExtra(EXTRA_PREFIX + index + "_published_at", ep.publishedAt)
-            intent.putExtra(EXTRA_PREFIX + index + "_owner", ep.owner)
-        }
+    fun read(context: Context, intent: Intent?): FavoritePlayback? {
+        val key = intent?.getStringExtra(EXTRA_KEY) ?: return null
+        return LaunchPayloads.read(context, key) { fromJson(JSONObject(it)) }
     }
 
-    /** 从 Intent 读取收藏夹队列；不是播放全部入口时返回 null。 */
-    fun read(intent: Intent?): FavoritePlayback? {
-        if (intent == null) return null
-        val count = intent.getIntExtra(EXTRA_COUNT, 0)
-        if (count <= 0) return null
-        val entries = ArrayList<UgcEpisode>(count)
-        for (index in 0 until count) {
-            val prefix = EXTRA_PREFIX + index + "_"
-            val bvid = intent.getStringExtra(prefix + "bvid").orEmpty()
-            val cid = intent.getLongExtra(prefix + "cid", 0L)
-            // 收藏接口不返回 cid，这里只要求有 bvid；cid 由播放页拉详情后补全
-            if (bvid.isBlank()) continue
-            entries.add(
-                UgcEpisode(
-                    bvid = bvid,
-                    aid = intent.getLongExtra(prefix + "aid", 0L),
-                    cid = cid,
-                    title = intent.getStringExtra(prefix + "title").orEmpty(),
-                    duration = intent.getIntExtra(prefix + "duration", 0),
-                    cover = intent.getStringExtra(prefix + "cover").orEmpty(),
-                    publishedAt = intent.getLongExtra(prefix + "published_at", 0L),
-                    owner = intent.getStringExtra(prefix + "owner").orEmpty()
-                )
-            )
-        }
-        if (entries.isEmpty()) return null
-        return FavoritePlayback(
-            folderId = intent.getLongExtra(EXTRA_FOLDER_ID, 0L),
-            folderName = intent.getStringExtra(EXTRA_FOLDER_NAME).orEmpty(),
-            entries = entries,
-            startIndex = intent.getIntExtra(EXTRA_START_INDEX, 0).coerceIn(0, entries.lastIndex),
-            startPositionMs = intent.getLongExtra(EXTRA_START_MS, 0L)
-        )
+    fun toJson(playback: FavoritePlayback) = JSONObject().apply {
+        put("folderId", playback.folderId)
+        put("folderName", playback.folderName)
+        put("startIndex", playback.startIndex)
+        put("startPositionMs", playback.startPositionMs)
+        put("entries", playback.entries.toEpisodeJson())
     }
+
+    fun fromJson(json: JSONObject): FavoritePlayback = requireNotNull(normalized(FavoritePlayback(
+        folderId = json.getLong("folderId"), folderName = json.optString("folderName"),
+        entries = json.getJSONArray("entries").readEpisodes(), startIndex = json.optInt("startIndex"),
+        startPositionMs = json.optLong("startPositionMs")
+    )))
+}
+
+internal fun List<UgcEpisode>.toEpisodeJson() = JSONArray().also { episodes ->
+    for (ep in this) episodes.put(JSONObject().apply {
+        put("bvid", ep.bvid)
+        put("aid", ep.aid)
+        put("cid", ep.cid)
+        put("title", ep.title)
+        put("duration", ep.duration)
+        put("cover", ep.cover)
+        put("publishedAt", ep.publishedAt)
+        put("charge", ep.charge)
+        if (ep.owner.isNotBlank()) put("owner", ep.owner)
+    })
+}
+
+internal fun JSONArray.readEpisodes(): List<UgcEpisode> = List(length()) { index ->
+    val ep = getJSONObject(index)
+    UgcEpisode(
+        bvid = ep.optString("bvid"), aid = ep.optLong("aid"), cid = ep.optLong("cid"),
+        title = ep.optString("title"), duration = ep.optInt("duration"), cover = ep.optString("cover"),
+        publishedAt = ep.optLong("publishedAt"), charge = ep.optBoolean("charge"), owner = ep.optString("owner")
+    )
 }

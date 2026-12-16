@@ -275,73 +275,60 @@ object DownloadManager {
             .putString("destination", destination.key).apply()
     }
 
-    fun enqueueVideo(
-        context: Context,
-        item: VideoItem,
-        quality: Int,
-        label: String,
-        groupId: String = "",
-        groupTitle: String = "",
-        groupCoverUrl: String = "",
-        episodeNo: Int = 0
-    ) {
-        if (!init(context) || item.charge) return
-        synchronized(lock) {
-            val existing = tasks.values.firstOrNull {
-                it.type == TYPE_VIDEO && it.bvid == item.bvid && it.cid == item.cid &&
-                    it.quality == quality && it.state != STATE_COMPLETED
-            }
-            if (existing != null) return
-            val t = Task().apply {
-                id = idSeq.incrementAndGet()
-                type = TYPE_VIDEO; destination = defaultDestination(context)
-                bvid = item.bvid; cid = item.cid; aid = item.aid
-                title = item.title; owner = item.owner; coverUrl = item.cover
-                this.quality = quality; qualityLabel = label
-                this.groupId = groupId; this.groupTitle = groupTitle
-                this.groupCoverUrl = groupCoverUrl; this.episodeNo = episodeNo
-                publishedAt = item.publishedAt
-                durationMs = item.duration * 1000L
-                state = STATE_QUEUED; createdAt = System.currentTimeMillis()
-            }
-            addTaskLocked(t)
+    internal data class MediaEntry(val item: VideoItem, val episodeNo: Int = 0)
+
+    internal fun newMediaEntries(
+        existing: Collection<Task>, entries: List<MediaEntry>, groupId: String, quality: DownloadQuality?
+    ): List<MediaEntry> {
+        val type = if (quality == null) TYPE_AUDIO else TYPE_VIDEO
+        val inGroup = hashSetOf<Long>()
+        val active = hashSetOf<Pair<String, Long>>()
+        for (task in existing) {
+            if (task.type != type || (quality != null && task.quality != quality.qn)) continue
+            if (task.groupId == groupId) inGroup.add(task.cid)
+            // 进行中的同一媒体跨组也只传输一份，完成后允许另一个组独立下载。
+            else if (task.state != STATE_COMPLETED) active.add(task.bvid to task.cid)
         }
-        notifyListeners()
-        startDownloadService(context)
-        kick()
+        return entries.filter { (item, _) ->
+            !item.charge && item.cid > 0 && item.bvid.isNotBlank() &&
+                (item.bvid to item.cid) !in active && inGroup.add(item.cid)
+        }
     }
 
-    fun enqueueAudio(
-        context: Context,
-        item: VideoItem,
-        groupId: String = "",
-        groupTitle: String = "",
-        groupCoverUrl: String = "",
-        episodeNo: Int = 0
-    ) {
-        if (!init(context) || item.charge) return
-        synchronized(lock) {
-            val existing = tasks.values.firstOrNull {
-                it.type == TYPE_AUDIO && it.bvid == item.bvid && it.cid == item.cid && it.state != STATE_COMPLETED
+    /** quality 为 null 表示仅音频。返回实际新增数。 */
+    internal fun enqueueMediaBatch(
+        context: Context, entries: List<MediaEntry>, quality: DownloadQuality?,
+        groupId: String = "", groupTitle: String = "", groupCoverUrl: String = ""
+    ): Int {
+        if (entries.isEmpty() || !init(context)) return 0
+        val target = defaultDestination(context)
+        val added = synchronized(lock) {
+            val fresh = newMediaEntries(tasks.values, entries, groupId, quality)
+            if (fresh.isEmpty()) return 0
+            for ((item, number) in fresh) {
+                val task = Task().apply {
+                    id = idSeq.incrementAndGet()
+                    type = if (quality == null) TYPE_AUDIO else TYPE_VIDEO
+                    destination = target
+                    bvid = item.bvid; cid = item.cid; aid = item.aid
+                    title = item.title; owner = item.owner; coverUrl = item.cover
+                    this.quality = quality?.qn ?: 0; qualityLabel = quality?.label ?: "仅音频"
+                    this.groupId = groupId; this.groupTitle = groupTitle
+                    this.groupCoverUrl = groupCoverUrl; episodeNo = number
+                    publishedAt = item.publishedAt
+                    durationMs = item.duration * 1000L
+                    createdAt = System.currentTimeMillis()
+                }
+                tasks[task.id] = task
+                queue.add(task.id)
             }
-            if (existing != null) return
-            val t = Task().apply {
-                id = idSeq.incrementAndGet()
-                type = TYPE_AUDIO; destination = defaultDestination(context)
-                bvid = item.bvid; cid = item.cid; aid = item.aid
-                title = item.title; owner = item.owner; coverUrl = item.cover
-                qualityLabel = "仅音频"
-                this.groupId = groupId; this.groupTitle = groupTitle
-                this.groupCoverUrl = groupCoverUrl; this.episodeNo = episodeNo
-                publishedAt = item.publishedAt
-                durationMs = item.duration * 1000L
-                state = STATE_QUEUED; createdAt = System.currentTimeMillis()
-            }
-            addTaskLocked(t)
+            saveLocked()
+            fresh.size
         }
         notifyListeners()
         startDownloadService(context)
         kick()
+        return added
     }
 
     fun enqueueCover(

@@ -143,6 +143,35 @@ internal class EpisodeModeButton(context: Context, mode: () -> LocalPlayMode, on
     }
 }
 
+internal class EpisodeSheetOrder(private val count: Int) {
+    var reversed = false
+        private set
+
+    fun toggle() { reversed = !reversed }
+    fun sourceIndex(position: Int) = if (reversed) count - 1 - position else position
+}
+
+internal fun LinearLayout.addEpisodeSortButton(order: EpisodeSheetOrder, onChange: () -> Unit) {
+    val button = android.widget.FrameLayout(context)
+    val icon = SortOrderIconView(context, DownloadManager.SeasonSortOrder.OLDEST_FIRST, COLOR_MUTED, 1.7f)
+    button.addView(icon, android.widget.FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+    button.isFocusable = true
+    button.contentDescription = "当前正序，切换为倒序"
+    Ds.bindPressFeedback(button, 0.92f)
+    button.setOnClickListener {
+        order.toggle()
+        if (order.reversed) {
+            icon.update(DownloadManager.SeasonSortOrder.NEWEST_FIRST, COLOR_ROSE)
+            button.contentDescription = "当前倒序，切换为正序"
+        } else {
+            icon.update(DownloadManager.SeasonSortOrder.OLDEST_FIRST, COLOR_MUTED)
+            button.contentDescription = "当前正序，切换为倒序"
+        }
+        onChange()
+    }
+    addView(button, LinearLayout.LayoutParams(dp(44), dp(44)))
+}
+
 internal fun LinearLayout.addEpisodeActions(index: Int, total: Int, mode: () -> LocalPlayMode,
     pick: (LocalPlayMode) -> Unit, open: () -> Unit): EpisodeModeButton {
     val button = EpisodeModeButton(context, mode, pick)

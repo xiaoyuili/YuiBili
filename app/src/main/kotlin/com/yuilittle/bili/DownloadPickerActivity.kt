@@ -42,8 +42,9 @@ import java.util.Locale
  */
 class DownloadPickerActivity : Activity() {
 
+    private data class Launch(val item: VideoItem, val acceptedQns: List<Int>, val favorite: FavoritePlayback?)
+
     private lateinit var item: VideoItem
-    private var acceptedQns: IntArray = IntArray(0)
     private lateinit var qualities: List<DownloadQuality>
     private var selectedQuality: DownloadQuality? = null
 
@@ -84,6 +85,13 @@ class DownloadPickerActivity : Activity() {
     private var displayedEpisodes: List<IndexedEpisode> = emptyList()
     private var savingCover = false
     private val resolving = hashSetOf<String>()
+    private val detailBatches = ArrayDeque<DetailBatch>()
+    private val detailRequests = mutableMapOf<Int, BiliRequest>()
+
+    private class DetailBatch(val source: Group, val quality: DownloadQuality?, val entries: List<IndexedEpisode>) {
+        var next = 0
+        val resolved = arrayOfNulls<IndexedEpisode>(entries.size)
+    }
 
     private class IndexedEpisode(
         val originalIndex: Int,
@@ -104,15 +112,16 @@ class DownloadPickerActivity : Activity() {
             return
         }
 
-        val raw = intent.getStringExtra(EXTRA_ITEM_JSON).orEmpty()
-        item = parseVideoItem(raw)
-        acceptedQns = intent.getIntArrayExtra(EXTRA_ACCEPTED_QNS) ?: IntArray(0)
-        if (item.bvid.isBlank() && item.aid <= 0L) {
+        val launch = intent.getStringExtra(EXTRA_KEY)?.let { key ->
+            LaunchPayloads.read(this, key, ::decodeLaunch)
+        }
+        if (launch == null || (launch.item.bvid.isBlank() && launch.item.aid <= 0L)) {
             Toast.makeText(this, "视频信息缺失", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
-        qualities = availableDownloadQualities()
+        item = launch.item
+        qualities = availableDownloadQualities(launch.acceptedQns)
         selectedQuality = qualities.firstOrNull { !it.needsVip && it.qn == BiliPlayUrl.QUALITY_1080 }
             ?: qualities.firstOrNull { !it.needsVip }
             ?: qualities.firstOrNull()
@@ -133,7 +142,7 @@ class DownloadPickerActivity : Activity() {
                     duration = ep.duration.takeIf { it > 0 } ?: item.duration, cover = ep.cover, charge = ep.charge)
             }
         }
-        val fav = FavoritePlaybackLauncher.read(intent)?.takeIf { it.entries.isNotEmpty() }
+        val fav = launch.favorite?.takeIf { it.entries.isNotEmpty() }
         if (fav != null) {
             groups += Group("收藏夹", "fav-${fav.folderId}",
                 UgcSeason(fav.folderId, fav.folderName, fav.entries.first().cover, fav.entries), selectedQuality)
@@ -305,9 +314,7 @@ class DownloadPickerActivity : Activity() {
                 Toast.makeText(this, "充电专属视频暂不支持下载", Toast.LENGTH_SHORT).show()
                 return@actionItemRow
             }
-            if (alreadyQueued(item.cid, null)) return@actionItemRow
             enqueueCurrent(null)
-            Toast.makeText(this, "已加入音频下载队列", Toast.LENGTH_SHORT).show()
         })
 
         // 2. 视频画质选择与下载卡
@@ -365,9 +372,7 @@ class DownloadPickerActivity : Activity() {
                     Toast.makeText(this@DownloadPickerActivity, "${q.label} 需要大会员权限", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                if (alreadyQueued(item.cid, q)) return@setOnClickListener
                 enqueueCurrent(q)
-                Toast.makeText(this@DownloadPickerActivity, "已加入视频下载：${q.label}", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -1002,25 +1007,18 @@ class DownloadPickerActivity : Activity() {
     private fun enqueueCurrent(q: DownloadQuality?) {
         val parts = groups.firstOrNull { it.season.isMultiPage }
         val current = parts?.entries?.firstOrNull { it.episode.cid == item.cid }
-        if (parts != null && current != null) {
-            enqueueEpisode(current.episode, current.originalIndex + 1, parts.id,
-                parts.season.title.ifBlank { item.title }, parts.season.cover, q)
-        } else if (q == null) {
-            DownloadManager.enqueueAudio(this, item)
+        val added = if (parts != null && current != null) {
+            enqueueEpisodes(parts, listOf(current), q)
         } else {
-            DownloadManager.enqueueVideo(this, item, q.qn, q.label)
+            DownloadManager.enqueueMediaBatch(this, listOf(DownloadManager.MediaEntry(item)), q)
         }
-    }
-
-    private fun existingCids(q: DownloadQuality?) = DownloadManager.snapshot().filter {
-        if (q == null) it.type == DownloadManager.TYPE_AUDIO
-        else it.type == DownloadManager.TYPE_VIDEO && it.quality == q.qn
-    }.mapTo(hashSetOf()) { it.cid }
-
-    private fun alreadyQueued(cid: Long, q: DownloadQuality?): Boolean {
-        if (cid > 0 && cid !in existingCids(q)) return false
-        Toast.makeText(this, if (cid <= 0) "分集信息缺失" else "下载管理中已有该任务", Toast.LENGTH_SHORT).show()
-        return true
+        val message = when {
+            item.cid <= 0 || item.bvid.isBlank() -> "分集信息缺失"
+            added == 0 -> "下载管理中已有该任务"
+            q == null -> "已加入音频下载队列"
+            else -> "已加入视频下载：${q.label}"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     private fun enqueueSelectedSeasonEpisodes(season: UgcSeason) {
@@ -1029,44 +1027,18 @@ class DownloadPickerActivity : Activity() {
             Toast.makeText(this, "请先选择要下载的分集", Toast.LENGTH_SHORT).show()
             return
         }
-        val groupId = group.id
-        val groupTitle = season.title.ifBlank { item.title }
-        val groupCover = season.cover
         val q = if (audioOnlyInSeason) null else (group.quality ?: return)
         if (q != null && q.needsVip && !BiliSessionStore.isBigVip()) {
             Toast.makeText(this, "${q.label} 需要大会员权限", Toast.LENGTH_SHORT).show()
             return
         }
-        val existing = existingCids(q)
-        var added = 0
-        var pending = 0
-        for (entry in chosen) {
-            val ep = entry.episode
-            val episodeNo = entry.originalIndex + 1
-            // 收藏夹队列的 cid 可能为 0，先拉详情补全再入队
-            if (ep.cid <= 0L) {
-                val requestKey = "${entry.key}:${q?.qn}"
-                if (season.isMultiPage || !resolving.add(requestKey)) continue
-                pending++
-                BiliApi.fetchDetail(ep.bvid, ep.aid) { detail, _, error ->
-                    resolving.remove(requestKey)
-                    if (isFinishing || isDestroyed) return@fetchDetail
-                    val cid = detail?.cid ?: 0L
-                    if (detail == null || cid <= 0L || detail.charge) {
-                        Toast.makeText(this, "「${ep.title}」获取分集信息失败${error?.let { "：$it" }.orEmpty()}", Toast.LENGTH_SHORT).show()
-                        return@fetchDetail
-                    }
-                    if (cid in existingCids(q)) return@fetchDetail
-                    enqueueEpisode(ep.copy(cid = cid, aid = detail.aid, bvid = detail.bvid,
-                        cover = ep.cover.ifBlank { detail.cover }, owner = ep.owner.ifBlank { detail.owner },
-                        duration = detail.duration, publishedAt = detail.publishedAt),
-                        episodeNo, groupId, groupTitle, groupCover, q)
-                }
-            } else if (existing.add(ep.cid)) {
-                enqueueEpisode(ep, episodeNo, groupId, groupTitle, groupCover, q)
-                added++
-            }
-        }
+        val (ready, missing) = chosen.partition { it.episode.cid > 0L }
+        val added = enqueueEpisodes(group, ready, q)
+        // 多 P 详情只给出默认分集 cid，不能用它替代其他 P。
+        val unresolved = missing.filter { !season.isMultiPage && resolving.add("${group.id}:${it.key}:${q?.qn}") }
+        unresolved.chunked(12).forEach { detailBatches.addLast(DetailBatch(group, q, it)) }
+        pumpDetails()
+        val pending = unresolved.size
         val modeLabel = if (audioOnlyInSeason) "音频" else "视频"
         val message = when {
             pending > 0 -> "已加入 $added 个$modeLabel，正在获取 $pending 个视频信息"
@@ -1076,28 +1048,57 @@ class DownloadPickerActivity : Activity() {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
-    /** q 为 null 表示仅音频。 */
-    private fun enqueueEpisode(
-        ep: UgcEpisode,
-        episodeNo: Int,
-        groupId: String,
-        groupTitle: String,
-        groupCover: String,
-        q: DownloadQuality?
-    ) {
-        val epItem = item.copy(
-            bvid = ep.bvid, aid = ep.aid, cid = ep.cid,
-            title = ep.title, duration = ep.duration,
-            publishedAt = ep.publishedAt,
-            owner = ep.owner.ifBlank { if (groupId.startsWith("fav-")) "" else item.owner },
-            charge = ep.charge, season = null, partSeason = null,
-            cover = ep.cover.ifBlank { groupCover }
-        )
-        if (q == null) {
-            DownloadManager.enqueueAudio(this, epItem, groupId, groupTitle, groupCover, episodeNo)
-        } else {
-            DownloadManager.enqueueVideo(this, epItem, q.qn, q.label, groupId, groupTitle, groupCover, episodeNo)
+    private fun enqueueEpisodes(source: Group, entries: List<IndexedEpisode>, q: DownloadQuality?): Int {
+        val season = source.season
+        val fallbackOwner = if (source.id.startsWith("fav-")) "" else item.owner
+        val media = entries.map { entry ->
+            val ep = entry.episode
+            val video = item.copy(
+                bvid = ep.bvid, aid = ep.aid, cid = ep.cid, title = ep.title, duration = ep.duration,
+                publishedAt = ep.publishedAt, owner = ep.owner.ifBlank { fallbackOwner },
+                charge = ep.charge, season = null, partSeason = null, cover = ep.cover.ifBlank { season.cover }
+            )
+            DownloadManager.MediaEntry(video, entry.originalIndex + 1)
         }
+        return DownloadManager.enqueueMediaBatch(this, media, q, source.id, season.title.ifBlank { item.title }, season.cover)
+    }
+
+    // fetchDetail 回调在主线程。切换分组、画质或再次点击也共用这三个请求名额。
+    private fun pumpDetails() {
+        val batch = detailBatches.firstOrNull() ?: return
+        while (detailRequests.size < 3 && batch.next < batch.entries.size) {
+            val index = batch.next++
+            val entry = batch.entries[index]
+            val ep = entry.episode
+            detailRequests[index] = BiliApi.fetchDetail(ep.bvid, ep.aid) { detail, _, _ ->
+                detailRequests.remove(index)
+                if (isFinishing || isDestroyed) return@fetchDetail
+                if (detail != null && detail.cid > 0 && detail.bvid.isNotBlank() && !detail.charge) {
+                    batch.resolved[index] = IndexedEpisode(entry.originalIndex, ep.copy(
+                        cid = detail.cid, aid = detail.aid, bvid = detail.bvid,
+                        cover = ep.cover.ifBlank { detail.cover }, owner = ep.owner.ifBlank { detail.owner },
+                        duration = detail.duration, publishedAt = detail.publishedAt
+                    ))
+                }
+                if (detailRequests.isEmpty() && batch.next == batch.entries.size) {
+                    detailBatches.removeFirst()
+                    batch.entries.forEach { resolving.remove("${batch.source.id}:${it.key}:${batch.quality?.qn}") }
+                    val resolved = batch.resolved.filterNotNull()
+                    enqueueEpisodes(batch.source, resolved, batch.quality)
+                    val failed = batch.entries.size - resolved.size
+                    if (failed > 0) Toast.makeText(this, "$failed 个视频获取分集信息失败", Toast.LENGTH_SHORT).show()
+                }
+                pumpDetails()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        detailRequests.values.forEach { it.cancel() }
+        detailRequests.clear()
+        detailBatches.clear()
+        resolving.clear()
+        super.onDestroy()
     }
 
     private fun showSeasonSortSheet() {
@@ -1502,7 +1503,7 @@ class DownloadPickerActivity : Activity() {
         return SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(Date(epochSeconds * 1000L))
     }
 
-    private fun availableDownloadQualities(): List<DownloadQuality> {
+    private fun availableDownloadQualities(acceptedQns: List<Int>): List<DownloadQuality> {
         val all = BiliApi.downloadQualities()
         val accepted = acceptedQns.toSet()
         return if (accepted.isEmpty()) all else all.filter { it.qn in accepted }.ifEmpty { all }
@@ -1511,10 +1512,31 @@ class DownloadPickerActivity : Activity() {
     companion object {
         private const val KIND_IMAGE = 0
         private const val KIND_AUDIO = 1
-        const val EXTRA_ITEM_JSON = "item_json"
-        const val EXTRA_ACCEPTED_QNS = "accepted_qns"
+        private const val EXTRA_KEY = "download_key"
 
-        fun itemToJson(item: VideoItem): String = JSONObject().apply {
+        internal fun intent(context: Context, item: VideoItem, acceptedQns: List<Int>, favorite: FavoritePlayback? = null): Intent {
+            val launch = Launch(item, acceptedQns.toList(), favorite)
+            val key = LaunchPayloads.put(context, launch) { payload ->
+                JSONObject().apply {
+                    put("item", itemToJson(payload.item))
+                    put("qualities", JSONArray(payload.acceptedQns))
+                    payload.favorite?.let { put("favorite", FavoritePlaybackLauncher.toJson(it)) }
+                }.toString()
+            }
+            return Intent(context, DownloadPickerActivity::class.java).putExtra(EXTRA_KEY, key)
+        }
+
+        private fun decodeLaunch(raw: String): Launch {
+            val json = JSONObject(raw)
+            val qualities = json.getJSONArray("qualities")
+            return Launch(
+                parseVideoItem(json.getJSONObject("item")),
+                List(qualities.length()) { qualities.getInt(it) },
+                json.optJSONObject("favorite")?.let(FavoritePlaybackLauncher::fromJson)
+            )
+        }
+
+        private fun itemToJson(item: VideoItem): JSONObject = JSONObject().apply {
             put("bvid", item.bvid)
             put("title", item.title)
             put("owner", item.owner)
@@ -1538,46 +1560,20 @@ class DownloadPickerActivity : Activity() {
                     put("title", s.title)
                     put("cover", s.cover)
                     put("isMultiPage", s.isMultiPage)
-                    val eps = JSONArray()
-                    s.episodes.forEach { e ->
-                        eps.put(JSONObject().apply {
-                            put("bvid", e.bvid)
-                            put("aid", e.aid)
-                            put("cid", e.cid)
-                            put("title", e.title)
-                            put("duration", e.duration)
-                            put("cover", e.cover)
-                            put("publishedAt", e.publishedAt)
-                            put("charge", e.charge)
-                            if (e.owner.isNotBlank()) put("owner", e.owner)
-                        })
-                    }
-                    put("episodes", eps)
+                    put("episodes", s.episodes.toEpisodeJson())
                 })
             }
             item.season?.let { writeSeason("season", it) }
             item.partSeason?.let {
                 if (it == item.season) put("sameParts", true) else writeSeason("partSeason", it)
             }
-        }.toString()
+        }
 
-        private fun parseVideoItem(raw: String): VideoItem {
-            val o = JSONObject(raw)
+        private fun parseVideoItem(o: JSONObject): VideoItem {
             fun readSeason(key: String) = o.optJSONObject(key)?.let { s ->
-                val epsArr = s.optJSONArray("episodes")
-                val eps = if (epsArr == null) emptyList() else (0 until epsArr.length()).map { i ->
-                    val e = epsArr.getJSONObject(i)
-                    UgcEpisode(
-                        bvid = e.optString("bvid"), aid = e.optLong("aid"), cid = e.optLong("cid"),
-                        title = e.optString("title"), duration = e.optInt("duration"),
-                        cover = e.optString("cover"),
-                        publishedAt = e.optLong("publishedAt", 0L),
-                        charge = e.optBoolean("charge"), owner = e.optString("owner")
-                    )
-                }
                 UgcSeason(
                     id = s.optLong("id"), title = s.optString("title"), cover = s.optString("cover"),
-                    episodes = eps, isMultiPage = s.optBoolean("isMultiPage")
+                    episodes = s.getJSONArray("episodes").readEpisodes(), isMultiPage = s.optBoolean("isMultiPage")
                 )
             }
             val season = readSeason("season")

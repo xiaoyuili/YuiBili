@@ -15,6 +15,40 @@ import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
 
+internal data class FollowingLoad(val refresh: Boolean, val offset: String, val skipped: Int = 0)
+
+internal class FollowingPages(private val video: Boolean) {
+    private val ids = HashSet<String>()
+    val items = ArrayList<SpaceDynamic>()
+    var cursor = ""
+        private set
+    var loaded = false
+        private set
+
+    fun start(refresh: Boolean) = FollowingLoad(refresh, if (refresh) "" else cursor)
+
+    private fun key(item: SpaceDynamic) = if (video) item.video?.bvid?.takeIf { it.isNotBlank() } ?: item.id else item.id
+
+    fun accept(load: FollowingLoad, page: CursorPage<SpaceDynamic>): FollowingLoad? {
+        val next = page.nextOffset?.takeIf { page.hasMore && it.isNotBlank() && it != load.offset }.orEmpty()
+        val fresh = page.items.filter { load.refresh || key(it) !in ids }
+        if (fresh.isEmpty() && next.isNotEmpty()) {
+            // 追加时已扫描的空页可以提交。刷新链的偏移量只属于本次请求，不能用来续接旧列表。
+            if (!load.refresh) cursor = next
+            if (load.skipped < 3) return load.copy(offset = next, skipped = load.skipped + 1)
+            if (load.refresh && items.isNotEmpty()) return null
+        }
+        if (load.refresh) {
+            items.clear()
+            ids.clear()
+        }
+        fresh.forEach { if (ids.add(key(it))) items.add(it) }
+        cursor = next
+        loaded = true
+        return null
+    }
+}
+
 internal class FollowingFeedView(context: Context) : FrameLayout(context) {
     private val activity = context as Activity
     private val tablet = LayoutMode.isTablet
@@ -103,10 +137,7 @@ internal class FollowingFeedView(context: Context) : FrameLayout(context) {
     }
 
     private inner class Panel(private val video: Boolean) : FrameLayout(activity) {
-        private val items = ArrayList<SpaceDynamic>()
-        private val ids = HashSet<String>()
-        private var cursor = ""
-        private var loaded = false
+        private var pages = FollowingPages(video)
         private var request: BiliRequest? = null
         private var failed = false
         private val footer = TextView(context).apply {
@@ -155,8 +186,8 @@ internal class FollowingFeedView(context: Context) : FrameLayout(context) {
 
         init {
             list.setPadding(list.paddingLeft, dp(8), list.paddingRight, dp(if (tablet) 28 else 88))
-            list.setFooter(footer)
-            list.onNearBottom = { if (!failed && cursor.isNotEmpty()) load(false) }
+            list.setFooter(footer, waitForPlacement = true)
+            list.onNearBottom = { if (!failed && pages.cursor.isNotEmpty()) load(pages.start(false)) }
             addView(list, LayoutParams(-1, -1))
             addView(message, LayoutParams(-1, -2, Gravity.CENTER).apply { bottomMargin = dp(36) })
             addView(spinner, LayoutParams(dp(24), dp(24), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(10) })
@@ -172,14 +203,12 @@ internal class FollowingFeedView(context: Context) : FrameLayout(context) {
         private fun openDetail(item: SpaceDynamic) = SpaceDynamicDetailActivity.open(activity, item)
         private fun openVideo(bvid: String?, aid: Long?) = VideoDetailActivity.open(activity, bvid.orEmpty(), aid ?: 0L)
         private fun feedback(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
-        private fun sync(replace: Boolean) = list.syncItems(items, forceRebuild = replace,
+        private fun sync(replace: Boolean) = list.syncItems(pages.items, forceRebuild = replace,
             onOpenDetail = ::openDetail, onOpenVideo = ::openVideo, onFeedback = ::feedback)
 
         fun reset() {
             stopLoading()
-            items.clear(); ids.clear()
-            cursor = ""
-            loaded = false
+            pages = FollowingPages(video)
             failed = false
             message.visibility = GONE
             footer.visibility = GONE
@@ -193,7 +222,7 @@ internal class FollowingFeedView(context: Context) : FrameLayout(context) {
             list.animate().cancel()
             list.translationY = 0f
             dragging = false
-            if (loaded && cursor.isNotEmpty()) showFooter("点击加载更多") { load(false) }
+            if (pages.loaded && !failed) showPageState()
         }
 
         private fun showMessage(label: String, click: (() -> Unit)? = null) {
@@ -217,54 +246,53 @@ internal class FollowingFeedView(context: Context) : FrameLayout(context) {
                         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         .putExtra(EXTRA_SWITCH_TO_ACCOUNT, true))
                 }
-            } else if (!loaded && !failed) load(true)
+            } else if (!pages.loaded && !failed) load(pages.start(true))
         }
 
-        private fun load(refresh: Boolean, skipped: Int = 0, offset: String = if (refresh) "" else cursor) {
+        private fun showPageState() {
+            val more = pages.cursor.isNotEmpty()
+            when {
+                pages.items.isEmpty() && more -> showMessage("继续查看更早的动态") { load(pages.start(false)) }
+                pages.items.isEmpty() -> showMessage(if (video) "关注的 UP 主暂未投稿视频" else "关注的 UP 主暂无动态")
+                more -> showFooter("点击加载更多") { load(pages.start(false)) }
+                else -> showFooter("已经到底了")
+            }
+        }
+
+        private fun load(current: FollowingLoad) {
             if (request != null || !BiliSessionStore.isCurrent(session)) return
             failed = false
             message.visibility = GONE
             footer.visibility = GONE
-            if (refresh || items.isEmpty()) {
+            if (current.refresh || pages.items.isEmpty()) {
                 spinner.visibility = VISIBLE
                 spinner.alpha = 1f
-                if (items.isNotEmpty()) moveList(dp(44).toFloat())
+                if (pages.items.isNotEmpty()) moveList(dp(44).toFloat())
             } else showFooter("正在加载…")
-            request = BiliSpaceApi.fetchFollowingFeed(video, offset) { page, error ->
+            request = BiliSpaceApi.fetchFollowingFeed(video, current.offset) { page, error ->
                 request = null
                 if (!BiliSessionStore.isCurrent(session)) return@fetchFollowingFeed
                 if (page == null) {
-                    failed = true
+                    failed = pages.items.isEmpty() || !current.refresh
                     settle()
-                    if (items.isEmpty()) showMessage("${error ?: "加载失败"}\n点击重试") { load(true) }
-                    else if (refresh) {
+                    if (pages.items.isEmpty()) showMessage("${error ?: "加载失败"}\n点击重试") { load(current) }
+                    else if (current.refresh) {
                         feedback(error ?: "刷新失败")
-                        if (cursor.isNotEmpty()) showFooter("点击加载更多") { load(false) }
-                    } else showFooter("加载失败，点击重试") { load(false) }
+                        showPageState()
+                    } else showFooter("加载失败，点击重试") { load(current) }
                     return@fetchFollowingFeed
                 }
-                val next = page.nextOffset.orEmpty().takeIf { page.hasMore && it != offset }.orEmpty()
-                val fresh = page.items.filter { refresh || key(it) !in ids }
-                if (fresh.isEmpty() && next.isNotEmpty() && skipped < 3) {
-                    load(refresh, skipped + 1, next)
+                val next = pages.accept(current, page)
+                if (next != null) {
+                    load(next)
                     return@fetchFollowingFeed
                 }
-                if (refresh) { items.clear(); ids.clear() }
-                fresh.forEach { if (ids.add(key(it))) items.add(it) }
-                loaded = true
-                cursor = next
                 settle()
-                sync(refresh)
-                when {
-                    items.isEmpty() && cursor.isNotEmpty() -> showMessage("继续查看更早的动态") { load(false) }
-                    items.isEmpty() -> showMessage(if (video) "关注的 UP 主暂未投稿视频" else "关注的 UP 主暂无动态")
-                    cursor.isEmpty() -> showFooter("已经到底了")
-                    else -> showFooter("点击加载更多") { load(false) }
-                }
+                sync(current.refresh)
+                showPageState()
             }
         }
 
-        private fun key(item: SpaceDynamic) = if (video) item.video?.bvid?.takeIf { it.isNotBlank() } ?: item.id else item.id
         private fun moveList(y: Float) {
             list.animate().cancel()
             if (MotionTokens.isReduced(context)) list.translationY = y
@@ -310,7 +338,7 @@ internal class FollowingFeedView(context: Context) : FrameLayout(context) {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     dragging = false
                     parent.requestDisallowInterceptTouchEvent(false)
-                    if (refreshPending && event.actionMasked == MotionEvent.ACTION_UP) load(true) else settle()
+                    if (refreshPending && event.actionMasked == MotionEvent.ACTION_UP) load(pages.start(true)) else settle()
                 }
             }
             return true

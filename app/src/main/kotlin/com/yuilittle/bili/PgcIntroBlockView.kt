@@ -1,5 +1,6 @@
 package com.yuilittle.bili
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -8,18 +9,19 @@ import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.view.Gravity
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * PGC 播放页信息块：左竖版海报 + 右侧标题/标签/评分，简介完整显示。
+ * PGC 播放页信息块：左竖版海报 + 右侧标题/标签/评分，可折叠简介。
  *
  * 布局自管理（onMeasure/onLayout）：简介从「标题+标签」下方开始，
  * 与海报在纵向上重叠；FlowMarginSpan 让海报覆盖的行缩进「海报宽 + 间距」，
  * 其后各行全宽——右侧放不下时文字自然续到海报下方。
- * 简介高度用 UNSPECIFIED 测量，始终按全文高度展开，不受父容器可用高度影响。
+ * 简介始终测量全文，动画只改变可见高度，避免每帧重新排版。
  */
 internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
 
@@ -33,6 +35,11 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
     private val descView: TextView
     private var descFull = ""
     private var appliedSideLines = -1
+    private val arrow = LayoutMode.dropdownChevronIcon(context, Ds.colors.muted)
+    private var expanded = false
+    private var expansion = 0f
+    private var expandAnimator: ValueAnimator? = null
+    private var visibleDescHeight = 0
 
     private lateinit var posterView: ImageView
     private lateinit var posterFrame: FrameLayout
@@ -71,7 +78,14 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
             includeFontPadding = false
             setLineSpacing(dpF(2f), 1f)
         }
-        rightCol.addView(titleView, LinearLayout.LayoutParams(
+        val titleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(arrow, LinearLayout.LayoutParams(context.dp(16), context.dp(20)).apply {
+                leftMargin = context.dp(6)
+            })
+        }
+        rightCol.addView(titleRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         tagRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -91,6 +105,7 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
         }
         addView(descView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        setOnClickListener { toggleIntro() }
     }
 
     fun bind(
@@ -101,7 +116,13 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
         coverUrl: String,
         descFull: String
     ) {
+        expandAnimator?.cancel()
+        expanded = false
+        expansion = 0f
+        arrow.rotation = 0f
+        arrow.contentDescription = "展开简介"
         this.descFull = descFull
+        descView.text = descFull
         appliedSideLines = -1
         titleView.text = title
         tagRow.removeAllViews()
@@ -135,17 +156,13 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val topRow = getChildAt(0)
-        topRow.measure(
-            MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-        )
+        val contentWidth = (w - paddingLeft - paddingRight).coerceAtLeast(0)
+        val exactWidth = MeasureSpec.makeMeasureSpec(contentWidth, MeasureSpec.EXACTLY)
+        val freeHeight = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        topRow.measure(exactWidth, freeHeight)
         // 简介起点 = 标题+标签块底部（与海报竖直重叠，形成绕排），不随海报高度下移
         val descTop = rightCol.measuredHeight + descGapPx
-        val descWidth = (w - paddingLeft - paddingRight).coerceAtLeast(0)
-        descView.measure(
-            MeasureSpec.makeMeasureSpec(descWidth, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-        )
+        descView.measure(exactWidth, freeHeight)
         // 实际渲染行高（includeFontPadding=false 时 getLineHeight 偏大，会把行数算少一行）
         val actualLineH = measureLineHeight()
         // 与海报纵向相交的行都要缩进：向上取整，宁可多缩一行也不让文字压到海报上
@@ -154,11 +171,23 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
                 if (it <= 0f) 0 else kotlin.math.ceil(it).toInt()
             }.coerceIn(1, 12)
         } else 3
-        if (sideLines != appliedSideLines || descView.text.isNullOrEmpty()) {
+        if (sideLines != appliedSideLines) {
             appliedSideLines = sideLines
-            post { applyDescSpan(sideLines) }
+            applyDescSpan(sideLines)
+            descView.measure(exactWidth, freeHeight)
         }
-        val totalH = maxOf(topRow.measuredHeight, descTop + descView.measuredHeight) +
+        val previewLines = maxOf(3, sideLines)
+        val previewHeight = descView.layout?.takeIf { it.lineCount > previewLines }?.getLineTop(previewLines)
+        val canExpand = previewHeight != null
+        // 箭头占位保持标题行宽稳定，避免标题换行反过来改变可预览行数。
+        arrow.visibility = if (canExpand) View.VISIBLE else View.INVISIBLE
+        isClickable = canExpand
+        isFocusable = canExpand
+        val fullHeight = descView.measuredHeight
+        visibleDescHeight = if (previewHeight != null) {
+            previewHeight + ((fullHeight - previewHeight) * expansion).toInt()
+        } else fullHeight
+        val totalH = maxOf(topRow.measuredHeight, descTop + visibleDescHeight) +
             paddingTop + paddingBottom
         setMeasuredDimension(w, resolveSize(totalH, heightMeasureSpec))
     }
@@ -181,12 +210,43 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
         topRow.layout(paddingLeft, paddingTop, w - paddingRight, paddingTop + topRow.measuredHeight)
         val descTop = paddingTop + rightCol.measuredHeight + descGapPx
         descView.layout(
-            paddingLeft, descTop, w - paddingRight, descTop + descView.measuredHeight
+            paddingLeft, descTop, w - paddingRight, descTop + visibleDescHeight
         )
+    }
+
+    private fun toggleIntro() {
+        if (!isClickable) return
+        expandAnimator?.cancel()
+        expanded = !expanded
+        arrow.contentDescription = if (expanded) "收起简介" else "展开简介"
+        val target = if (expanded) 1f else 0f
+        if (MotionTokens.isReduced(context)) {
+            expandAnimator = null
+            expansion = target
+            arrow.rotation = target * 180f
+            requestLayout()
+            return
+        }
+        expandAnimator = ValueAnimator.ofFloat(expansion, target).apply {
+            duration = if (expanded) 280L else 240L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                expansion = it.animatedValue as Float
+                arrow.rotation = expansion * 180f
+                requestLayout()
+            }
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        expandAnimator?.end()
+        super.onDetachedFromWindow()
     }
 
     private fun applyDescSpan(sideLines: Int) {
         val leading = posterWidthPx + posterGapPx
+        if (descFull.isEmpty()) return
         val builder = SpannableStringBuilder(descFull)
         builder.setSpan(
             FlowMarginSpan(leading, sideLines),
@@ -194,11 +254,6 @@ internal class PgcIntroBlockView(context: Context) : FrameLayout(context) {
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
         )
         descView.text = builder
-        android.util.Log.d(
-            "PgcIntro",
-            "len=${descFull.length} w=$width rch=${rightCol.height} side=$sideLines " +
-                "descH=${descView.height} lines=${descView.layout?.lineCount}"
-        )
     }
 
     private fun chip(text: String, highlighted: Boolean): TextView = TextView(context).apply {

@@ -114,7 +114,18 @@ internal class AudioSessionPlayer(
         return builder.build()
     }
 
+    private var cachedRevision: Any? = null
+    private var cachedItems: List<MediaItemData> = emptyList()
+
     private fun buildQueue(snapshot: PlaybackSnapshot): List<MediaItemData> {
+        if (cachedRevision !== engine.queueRevision) {
+            cachedItems = createQueue(snapshot)
+            cachedRevision = engine.queueRevision
+        }
+        return cachedItems
+    }
+
+    private fun createQueue(snapshot: PlaybackSnapshot): List<MediaItemData> {
         if (snapshot.isOnline) {
             val seasonTitle = snapshot.seasonTitle
             return engine.onlineQueueSnapshot().mapIndexed { index, ep ->

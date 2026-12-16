@@ -1919,12 +1919,8 @@ class PgcDetailActivity : Activity() {
         }
     }
 
-    /** 携带视频信息与可用画质跳转下载页。收藏夹播放态同时带上收藏夹队列。 */
     private fun launchDownloadPicker(item: VideoItem, acceptedQualities: List<Int>) {
-        val intent = Intent(this, DownloadPickerActivity::class.java)
-            .putExtra(DownloadPickerActivity.EXTRA_ITEM_JSON, DownloadPickerActivity.itemToJson(item))
-            .putExtra(DownloadPickerActivity.EXTRA_ACCEPTED_QNS, acceptedQualities.toIntArray())
-        startActivity(intent)
+        startActivity(DownloadPickerActivity.intent(this, item, acceptedQualities))
     }
 
     /**
@@ -2610,7 +2606,8 @@ class PgcDetailActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             topMargin = dp(8)
         })
-        // Sheet header
+        val sheetOrder = EpisodeSheetOrder(episodes.size)
+        val list = ListView(this)
         panel.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2634,6 +2631,10 @@ class PgcDetailActivity : Activity() {
                     setPadding(0, dp(2), 0, 0)
                 })
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (episodes.size > 1) addEpisodeSortButton(sheetOrder) {
+                (list.adapter as BaseAdapter).notifyDataSetChanged()
+                list.setSelectionFromTop(0, 0)
+            }
             addView(TextView(this@PgcDetailActivity).apply {
                 text = "✕"
                 textSize = 14f
@@ -2654,7 +2655,7 @@ class PgcDetailActivity : Activity() {
         val rowHeight = dp(76)
         val thumbW = dp(96)
         val thumbH = dp(56)
-        val list = ListView(this).apply {
+        list.apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             divider = ColorDrawable(COLOR_BORDER)
@@ -2662,8 +2663,8 @@ class PgcDetailActivity : Activity() {
             setSelector(android.R.color.transparent)
             adapter = object : BaseAdapter() {
                 override fun getCount() = episodes.size
-                override fun getItem(position: Int) = episodes[position]
-                override fun getItemId(position: Int) = position.toLong()
+                override fun getItem(position: Int) = episodes[sheetOrder.sourceIndex(position)]
+                override fun getItemId(position: Int) = sheetOrder.sourceIndex(position).toLong()
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
                     val row = (convertView as? LinearLayout) ?: LinearLayout(this@PgcDetailActivity).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -2727,7 +2728,8 @@ class PgcDetailActivity : Activity() {
                     }
                     val holder = row.tag as EpisodeSheetRow
                     val episode = getItem(position)
-                    val isCurrent = position == currentIndex
+                    val original = sheetOrder.sourceIndex(position)
+                    val isCurrent = original == currentIndex
                     row.setBackgroundColor(if (isCurrent) COLOR_ROSE_SOFT else Color.TRANSPARENT)
 
                     val coverUrl = episode.cover.ifBlank { season.cover }
@@ -2753,14 +2755,15 @@ class PgcDetailActivity : Activity() {
                             if (isNotEmpty()) append(" · ")
                             append(formatPublishedDate(episode.publishedAt))
                         }
-                        if (isEmpty()) append("第 ${position + 1} 集")
+                        if (isEmpty()) append("第 ${original + 1} 集")
                     }
                     holder.sub.text = metaText
                     holder.sub.setTextColor(if (isCurrent) COLOR_ROSE else COLOR_MUTED)
                     return row
                 }
             }
-            setOnItemClickListener { _, _, index, _ ->
+            setOnItemClickListener { _, _, position, _ ->
+                val index = sheetOrder.sourceIndex(position)
                 val episode = episodes[index]
                 dialog.dismiss()
                 if (index != currentIndex && (episode.bvid.isNotBlank() || episode.aid > 0L)) {

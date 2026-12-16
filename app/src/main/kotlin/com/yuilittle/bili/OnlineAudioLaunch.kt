@@ -2,7 +2,7 @@ package com.yuilittle.bili
 
 import android.content.Context
 import android.content.Intent
-import java.util.UUID
+import org.json.JSONObject
 
 internal data class OnlineAudioLaunch(
     val entry: UgcEpisode,
@@ -11,22 +11,47 @@ internal data class OnlineAudioLaunch(
     val favorite: FavoritePlayback? = null
 )
 
-// 整个队列只在进程内交接，避免大合集占满 Binder 缓冲区。重建可重复读取同一标识。
-internal class AudioLaunchStore {
-    private val recent = LinkedHashMap<String, OnlineAudioLaunch>()
+internal fun List<UgcEpisode>.audioIndex(current: UgcEpisode?): Int =
+    if (current == null) -1 else playingIndex(current.bvid, current.aid, current.cid)
 
-    @Synchronized fun put(launch: OnlineAudioLaunch): String {
-        val key = UUID.randomUUID().toString()
-        recent[key] = launch
-        if (recent.size > 3) recent.remove(recent.keys.first())
-        return key
+internal fun OnlineAudioLaunch.audioSourceQueue(): ArrayList<UgcEpisode> {
+    val queue = ArrayList(favorite?.entries ?: season?.episodes.orEmpty())
+    val index = if (favorite == null && season?.isMultiPage == true) queue.audioIndex(entry)
+        else queue.queueIndex(entry.bvid, entry.aid, entry.cid)
+    if (index < 0) queue.add(0, entry)
+    else if (queue[index].cid != entry.cid && entry.cid > 0) {
+        // 合集或收藏夹可能只给父稿件的首 P，保留它在原队列里的位置。
+        queue[index] = entry
     }
-
-    @Synchronized fun get(key: String): OnlineAudioLaunch? = recent[key]
+    return queue
 }
 
 internal object OnlineAudioLauncher {
-    private val launches = AudioLaunchStore()
+    private fun encode(launch: OnlineAudioLaunch) = JSONObject().apply {
+        put("entry", listOf(launch.entry).toEpisodeJson())
+        put("position", launch.startPositionMs)
+        launch.season?.let { season ->
+            put("season", JSONObject().apply {
+                put("id", season.id)
+                put("title", season.title)
+                put("cover", season.cover)
+                put("parts", season.isMultiPage)
+                put("items", season.episodes.toEpisodeJson())
+            })
+        }
+        launch.favorite?.let { put("favorite", FavoritePlaybackLauncher.toJson(it)) }
+    }.toString()
+
+    private fun decode(text: String): OnlineAudioLaunch {
+        val json = JSONObject(text)
+        val season = json.optJSONObject("season")?.let {
+            UgcSeason(it.getLong("id"), it.getString("title"), it.getString("cover"),
+                it.getJSONArray("items").readEpisodes(), it.getBoolean("parts"))
+        }
+        return OnlineAudioLaunch(json.getJSONArray("entry").readEpisodes().single(), json.getLong("position"),
+            season, json.optJSONObject("favorite")?.let(FavoritePlaybackLauncher::fromJson))
+    }
+
     private const val EXTRA_QUEUE = "online_audio_queue_key"
     private const val EXTRA_BVID = "online_audio_bvid"
     private const val EXTRA_AID = "online_audio_aid"
@@ -40,7 +65,7 @@ internal object OnlineAudioLauncher {
     fun intent(context: Context, launch: OnlineAudioLaunch): Intent =
         Intent(context, AudioPlayerActivity::class.java).apply {
             val entry = launch.entry
-            putExtra(EXTRA_QUEUE, launches.put(launch))
+            putExtra(EXTRA_QUEUE, LaunchPayloads.put(context, launch, ::encode))
             putExtra(EXTRA_BVID, entry.bvid)
             putExtra(EXTRA_AID, entry.aid)
             putExtra(EXTRA_CID, entry.cid)
@@ -51,9 +76,8 @@ internal object OnlineAudioLauncher {
             putExtra(EXTRA_START_MS, launch.startPositionMs)
         }
 
-    fun read(intent: Intent?): OnlineAudioLaunch? {
-        if (intent == null) return null
-        intent.getStringExtra(EXTRA_QUEUE)?.let { key -> launches.get(key)?.let { return it } }
+    fun read(context: Context, intent: Intent): OnlineAudioLaunch? {
+        intent.getStringExtra(EXTRA_QUEUE)?.let { key -> LaunchPayloads.read(context, key, ::decode)?.let { return it } }
         val bvid = intent.getStringExtra(EXTRA_BVID) ?: return null
         val cid = intent.getLongExtra(EXTRA_CID, 0L)
         if (bvid.isBlank() || cid <= 0L) return null

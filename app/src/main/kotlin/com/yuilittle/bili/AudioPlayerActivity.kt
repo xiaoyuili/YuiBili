@@ -104,14 +104,13 @@ class AudioPlayerActivity : Activity() {
     // ── 在线后台播放模式 ──
     private var onlineLaunch: OnlineAudioLaunch? = null
     private var isOnlineMode = false
-    private val onlineQueue = ArrayList<UgcEpisode>()
-    private val onlineSourceQueue = ArrayList<UgcEpisode>()
+    private var onlineQueue: List<UgcEpisode> = emptyList()
     private var currentOnlineEpisode: UgcEpisode? = null
-    private var onlineGeneration = 0
-    private var onlineRequest: BiliRequest? = null
-    private var pendingOnlineStartMs = 0L
-
-    private val playlist = ArrayList<DownloadManager.Task>()
+    private var playlist: List<DownloadManager.Task> = emptyList()
+    private var recovery: Bundle? = null
+    private var savedThisPause = false
+    private var refreshQueueSheet: (() -> Unit)? = null
+    private var displayedRevision: Any? = null
     private var autoSavePlaylist = false
 
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
@@ -123,8 +122,7 @@ class AudioPlayerActivity : Activity() {
     private var pendingLaunchApplied = false
     /** 从通知栏进入：只附着当前播放，不发起新请求。 */
     private var attachOnly = false
-    /** 正在提交启动请求：此期间引擎快照不得反向覆盖 Intent 目标。 */
-    private var submittingLaunch = false
+    private var trackSlide = 0
     private var lastBoundTrackKey = ""
     private val serviceConnection = object : android.content.ServiceConnection {
         override fun onServiceConnected(name: android.content.ComponentName?, service: android.os.IBinder?) {
@@ -134,15 +132,12 @@ class AudioPlayerActivity : Activity() {
         }
 
         override fun onServiceDisconnected(name: android.content.ComponentName?) {
-            serviceBound = false
             playbackEngine = null
         }
     }
 
     /** Activity 不再自己持有播放器，统一指向引擎实例。 */
     private val exoPlayer: ExoPlayer? get() = playbackEngine?.player
-    private var playerListener: Player.Listener? = null
-    private var volumeFadeAnimator: ValueAnimator? = null
     private var userWantsPlayback = true
     private var activityResumed = false
     private var isSeeking = false
@@ -192,8 +187,7 @@ class AudioPlayerActivity : Activity() {
         sortOrder = runCatching {
             DownloadManager.SeasonSortOrder.valueOf(intent.getStringExtra(EXTRA_SORT_ORDER).orEmpty())
         }.getOrDefault(DownloadManager.SeasonSortOrder.DEFAULT)
-        onlineLaunch = OnlineAudioLauncher.read(intent)
-        isOnlineMode = onlineLaunch != null
+        recovery = savedInstanceState?.getBundle("audio_recovery")
         // 从通知栏进入：不提交新请求，等绑定引擎后直接展示当前播放
         attachOnly = intent.getBooleanExtra(EXTRA_ATTACH_ONLY, false)
 
@@ -203,85 +197,10 @@ class AudioPlayerActivity : Activity() {
             DownloadManager.LocalPlayMode.valueOf(prefs.getString(KEY_PLAY_MODE, "").orEmpty())
         }.getOrDefault(DownloadManager.LocalPlayMode.SEASON_SEQUENCE)
 
-        if (!attachOnly && !initPlaylist()) {
-            Toast.makeText(
-                this,
-                if (isOnlineMode) "无法获取在线音频信息" else "本地音频文件不存在或未下载完成",
-                Toast.LENGTH_SHORT
-            ).show()
-            finish()
-            return
-        }
-
         setContentView(buildUi())
-        bindCurrentTrackUi(animate = false)
-        preparePlayerAndPlay(fadeIn = true)
     }
 
-    private fun initPlaylist(): Boolean {
-        if (isOnlineMode) return initOnlineQueue()
-        val snap = DownloadManager.snapshot()
-        val entry = snap.firstOrNull {
-            it.id == currentTaskId && it.type == DownloadManager.TYPE_AUDIO && it.playable()
-        } ?: return false
-
-        playlist.clear()
-        if (autoSavePlaylist) {
-            val savedIds = loadSavedPlaylistIds()
-            val restored = DownloadManager.resolveSavedAudioPlaylist(savedIds, snap)
-            if (restored.isNotEmpty()) {
-                val mergedIds = DownloadManager.mergeAudioPlaylist(restored.map { it.id }, listOf(entry.id))
-                val byId = snap.associateBy { it.id }
-                mergedIds.mapNotNullTo(playlist) { byId[it] }
-                persistPlaylistIfEnabled()
-                return playlist.isNotEmpty()
-            }
-        }
-
-        if (entry.groupId.isNotBlank()) {
-            val siblings = snap.filter {
-                it.groupId == entry.groupId && it.type == DownloadManager.TYPE_AUDIO && it.playable()
-            }
-            playlist.addAll(DownloadManager.sortTasks(siblings, sortOrder).ifEmpty { listOf(entry) })
-        } else {
-            playlist.add(entry)
-        }
-        persistPlaylistIfEnabled()
-        return playlist.isNotEmpty()
-    }
-
-    /** 在线模式：入口分集 + 合集队列，固定为合集顺序，不落盘。 */
-    private fun initOnlineQueue(): Boolean {
-        val launch = onlineLaunch ?: return false
-        pendingOnlineStartMs = launch.startPositionMs.coerceAtLeast(0L)
-        currentOnlineEpisode = launch.entry
-        onlineSourceQueue.clear()
-        launch.season?.episodes?.let { onlineSourceQueue.addAll(it) }
-        if (onlineSourceQueue.none { it.samePlaybackPart(launch.entry) }) {
-            onlineSourceQueue.add(0, launch.entry)
-        }
-        onlineQueue.clear()
-        onlineQueue.addAll(sortOnlineQueue())
-        return onlineQueue.isNotEmpty()
-    }
-
-    private fun sortOnlineQueue(): List<UgcEpisode> =
-        DownloadManager.sortEpisodes(onlineSourceQueue, sortOrder)
-
-    private fun currentOnlineIndex(): Int = onlineQueue.indexOfFirst {
-        currentOnlineEpisode?.let { cur -> it.samePlaybackPart(cur) } == true
-    }
-
-    private fun loadSavedPlaylistIds(): List<Long> {        val raw = prefs.getString(KEY_SAVED_PLAYLIST_IDS, "").orEmpty()
-        if (raw.isBlank()) return emptyList()
-        return raw.split(',').mapNotNull { it.trim().toLongOrNull() }
-    }
-
-    private fun persistPlaylistIfEnabled() {
-        if (!autoSavePlaylist) return
-        val serialized = playlist.joinToString(",") { it.id.toString() }
-        prefs.edit().putString(KEY_SAVED_PLAYLIST_IDS, serialized).apply()
-    }
+    private fun currentOnlineIndex(): Int = onlineQueue.audioIndex(currentOnlineEpisode)
 
     private fun currentTask(): DownloadManager.Task? =
         playlist.firstOrNull { it.id == currentTaskId } ?: playlist.firstOrNull()
@@ -684,6 +603,7 @@ class AudioPlayerActivity : Activity() {
     private fun syncStageMotion(playing: Boolean) {
         updateStagePlayback(playing)
         playBtn.setPlaying(playing)
+        activeEqualizer?.setAnimating(playing && activityResumed)
     }
 
     // ── 右上角三点弹窗（舞台风格 + 播放设置一屏直出） ──────────
@@ -805,12 +725,7 @@ class AudioPlayerActivity : Activity() {
         })
         settingRow.addView(CapsuleSwitch(this, autoSavePlaylist) { on ->
             autoSavePlaylist = on
-            prefs.edit().putBoolean(KEY_AUTO_SAVE_PLAYLIST, on).apply()
-            if (on) {
-                persistPlaylistIfEnabled()
-            } else {
-                prefs.edit().remove(KEY_SAVED_PLAYLIST_IDS).apply()
-            }
+            playbackEngine?.setAutoSave(on)
         }, LinearLayout.LayoutParams(dp(42), dp(24)))
         card.addView(settingRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -889,6 +804,7 @@ class AudioPlayerActivity : Activity() {
     }
 
     private fun showPlaylistBottomSheet() {
+        if (onlineQueue.isEmpty() && playlist.isEmpty()) return
         val c = Ds.colors
         val isWide = LayoutMode.isWideScreen(this)
         val dialog = Dialog(this)
@@ -919,6 +835,10 @@ class AudioPlayerActivity : Activity() {
             textSize = if (isWide) 15f else 16.5f
             typeface = Ds.display(bold = true)
             setTextColor(c.text)
+            minimumHeight = dp(36)
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            Ds.bindPressFeedback(this, 0.98f)
         }
         head.addView(headCount, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -934,24 +854,54 @@ class AudioPlayerActivity : Activity() {
         }
         val queueAdapter = object : android.widget.BaseAdapter() {
             // 引擎回调会重新填充队列，单次刷新间保持 ListView 的数量和位置一致。
-            private var episodes = if (online) onlineQueue.toList() else emptyList()
-            private var tasks = if (online) emptyList() else playlist.toList()
+            private var episodes = onlineQueue
+            private var tasks = playlist
             private var current = currentPosition()
 
-            private fun currentPosition(): Int = if (online) {
-                episodes.indexOfFirst { currentOnlineEpisode?.samePlaybackPart(it) == true }
-            } else tasks.indexOfFirst { it.id == currentTaskId }
+            private fun currentPosition(): Int = if (online) episodes.audioIndex(currentOnlineEpisode)
+                else tasks.indexOfFirst { it.id == currentTaskId }
+
+            private var locating = false
 
             fun locateCurrent() {
-                if (current >= 0) scroll.setSelectionFromTop(current, scroll.height / 3)
+                if (locating || current !in 0 until count) return
+                locating = true
+                // 等 ListView 处理完首轮布局或数据刷新，再定位并跳过尚未对齐的这一帧。
+                scroll.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        scroll.viewTreeObserver.removeOnPreDrawListener(this)
+                        locating = false
+                        if (!dialog.isShowing || current !in 0 until count || scroll.height <= 0) return true
+                        scroll.setSelectionFromTop(current, scroll.height / 3)
+                        return false
+                    }
+                })
+                scroll.invalidate()
+            }
+
+            fun updateHeading() {
+                val label = "播放列表"
+                headCount.text = android.text.SpannableStringBuilder(label).apply {
+                    if (current >= 0) {
+                        append("  ")
+                        val start = length
+                        append("${current + 1} / $count")
+                        setSpan(android.text.style.ForegroundColorSpan(c.accent), start, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        setSpan(android.text.style.RelativeSizeSpan(0.82f), start, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+                headCount.contentDescription = if (current >= 0) "播放列表，定位到第 ${current + 1} 项，共 $count 项" else label
             }
 
             fun refresh() {
-                if (online) episodes = onlineQueue.toList() else tasks = playlist.toList()
+                val previous = current
+                val following = previous in scroll.firstVisiblePosition..scroll.lastVisiblePosition
+                episodes = onlineQueue
+                tasks = playlist
                 current = currentPosition()
-                headCount.text = "播放列表（$count）"
+                updateHeading()
                 notifyDataSetChanged()
-                if (online) locateCurrent()
+                if (current != previous && (following || previous < 0)) locateCurrent()
             }
 
             override fun getCount() = if (online) episodes.size else tasks.size
@@ -986,9 +936,7 @@ class AudioPlayerActivity : Activity() {
                     holder.subtitle.text = if (ep.owner.isBlank()) duration else "${ep.owner} · $duration"
                     holder.remove?.setOnClickListener {
                         if (ep.id == currentTaskId || playlist.size <= 1) return@setOnClickListener
-                        playlist.removeAll { it.id == ep.id }
-                        persistPlaylistIfEnabled()
-                        refresh()
+                        playbackEngine?.removeLocal(ep.id)
                     }
                     row.setOnClickListener {
                         dismissWithAnim()
@@ -1002,10 +950,14 @@ class AudioPlayerActivity : Activity() {
             }
         }
         scroll.adapter = queueAdapter
+        val refreshSheet = { queueAdapter.refresh() }
+        refreshQueueSheet = refreshSheet
 
         // 在线模式：原「添加」位置换成合集排序；本地模式保留添加
         val actionChip: View = if (isOnlineMode) {
-            buildSortChip { queueAdapter.refresh() }
+            buildSortChip { queueAdapter.locateCurrent() }.apply {
+                if (onlineLaunch?.favorite != null) visibility = View.GONE
+            }
         } else {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1040,14 +992,9 @@ class AudioPlayerActivity : Activity() {
                 })
         }
 
-        headCount.text = "播放列表（${queueAdapter.count}）"
-        scroll.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int,
-                                        oldL: Int, oldT: Int, oldR: Int, oldB: Int) {
-                v.removeOnLayoutChangeListener(this)
-                queueAdapter.locateCurrent()
-            }
-        })
+        queueAdapter.updateHeading()
+        headCount.setOnClickListener { queueAdapter.locateCurrent() }
+        queueAdapter.locateCurrent()
         if (isWide) {
             // 平板右侧悬浮面板：高度克制并上下留白、四周圆角，从右向左优雅滑入，且自动滚动定位到正在播放项
             sheet.addView(scroll, LinearLayout.LayoutParams(
@@ -1090,6 +1037,7 @@ class AudioPlayerActivity : Activity() {
             }
             dialog.setContentView(overlay)
             dialog.setOnDismissListener {
+                if (refreshQueueSheet === refreshSheet) refreshQueueSheet = null
                 activeEqualizer?.setAnimating(false)
                 activeEqualizer = null
             }
@@ -1116,6 +1064,7 @@ class AudioPlayerActivity : Activity() {
             ))
             dialog.setContentView(sheet)
             dialog.setOnDismissListener {
+                if (refreshQueueSheet === refreshSheet) refreshQueueSheet = null
                 activeEqualizer?.setAnimating(false)
                 activeEqualizer = null
             }
@@ -1238,7 +1187,7 @@ class AudioPlayerActivity : Activity() {
         chip.addView(icon, LinearLayout.LayoutParams(dp(14), dp(14)).apply { rightMargin = dp(4) })
         chip.addView(label)
         chip.setOnClickListener {
-            sortOrder = sortOrder.nextOrder()
+            playbackEngine?.setSortOrder(sortOrder.nextOrder()) ?: return@setOnClickListener
             val newTint =
                 if (sortOrder == DownloadManager.SeasonSortOrder.DEFAULT) Ds.colors.muted else Ds.colors.accent
             icon.update(sortOrder, newTint)
@@ -1249,9 +1198,6 @@ class AudioPlayerActivity : Activity() {
             } else {
                 Ds.pill(this, Ds.colors.accentSoft, Ds.colors.accent)
             }
-            onlineQueue.clear()
-            onlineQueue.addAll(sortOnlineQueue())
-            updateSkipButtonsState()
             onSorted()
         }
         return chip
@@ -1376,13 +1322,9 @@ class AudioPlayerActivity : Activity() {
 
         confirmBtn.setOnClickListener {
             if (selectedIds.isEmpty()) return@setOnClickListener
-            val merged = DownloadManager.mergeAudioPlaylist(playlist.map { it.id }, selectedIds.toList())
-            val byId = DownloadManager.snapshot().associateBy { it.id }
-            playlist.clear()
-            merged.mapNotNullTo(playlist) { byId[it] }
-            persistPlaylistIfEnabled()
+            val added = playbackEngine?.appendLocal(selectedIds.toList()) ?: return@setOnClickListener
             dialog.dismiss()
-            Toast.makeText(this, "已添加 ${selectedIds.size} 首到播放列表", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已添加 $added 首到播放列表", Toast.LENGTH_SHORT).show()
             showPlaylistBottomSheet()
         }
         sheet.addView(confirmBtn, LinearLayout.LayoutParams(
@@ -1459,10 +1401,9 @@ class AudioPlayerActivity : Activity() {
         if (targetId == currentTaskId) return
         val exists = playlist.any { it.id == targetId && it.playable() }
         if (!exists) return
-        currentTaskId = targetId
-        userWantsPlayback = true
-        bindCurrentTrackUi(animate = true, slideDir = slideDir)
+        trackSlide = slideDir
         playbackEngine?.selectLocal(targetId)
+        trackSlide = 0
         updateSkipButtonsState()
     }
 
@@ -1502,10 +1443,9 @@ class AudioPlayerActivity : Activity() {
     /** 在线切集：命令交给引擎，UI 由引擎快照回调刷新。 */
     private fun switchOnlineEpisode(target: UgcEpisode, slideDir: Int) {
         if (currentOnlineEpisode?.samePlaybackPart(target) == true) return
-        currentOnlineEpisode = target
-        userWantsPlayback = true
-        bindCurrentTrackUi(animate = true, slideDir = slideDir)
+        trackSlide = slideDir
         playbackEngine?.selectOnline(target)
+        trackSlide = 0
         updateSkipButtonsState()
     }
 
@@ -1531,33 +1471,6 @@ class AudioPlayerActivity : Activity() {
         }
     }
 
-    private fun fadeVolume(from: Float, to: Float, durationMs: Long, onEnd: (() -> Unit)? = null) {
-        volumeFadeAnimator?.cancel()
-        val player = exoPlayer ?: return
-        if (MotionTokens.isReduced(this)) {
-            player.volume = to
-            onEnd?.invoke()
-            return
-        }
-        player.volume = from
-        volumeFadeAnimator = ValueAnimator.ofFloat(from, to).apply {
-            duration = durationMs
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { anim ->
-                val v = anim.animatedValue as Float
-                exoPlayer?.volume = v
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                private var cancelled = false
-                override fun onAnimationCancel(animation: Animator) { cancelled = true }
-                override fun onAnimationEnd(animation: Animator) {
-                    if (!cancelled) onEnd?.invoke()
-                }
-            })
-            start()
-        }
-    }
-
     /** 离开音频页：停止播放并退出后台播放状态（切到后台不受影响）。 */
     private fun closeWithFade() {
         playbackEngine?.stopPlayback()
@@ -1574,33 +1487,42 @@ class AudioPlayerActivity : Activity() {
     private fun attachEngine(engine: AudioPlaybackEngine?) {
         if (engine == null) return
         playbackEngine = engine
-        engine.addListener(engineListener)
-        // 首次接入：提交本次启动请求（新播放或重新附着当前曲目）
-        if (!pendingLaunchApplied) {
-            pendingLaunchApplied = true
-            if (attachOnly) {
-                // 从通知栏进入：直接采用引擎当前状态，不发起新请求
-                isOnlineMode = engine.isOnlineMode()
-                syncQueuesFromEngine(engine)
-                bindCurrentTrackUi(animate = false)
-                syncStageMotion(engine.isPlaying())
-                updateProgressUi()
-            } else {
-                // 先标记已提交，避免引擎快照回调把 currentTaskId 覆盖成 0
-                submittingLaunch = true
-                try {
-                    submitLaunchRequest(engine)
-                } finally {
-                    submittingLaunch = false
-                }
+        val state = recovery
+        val hasQueue = engine.snapshot().queueSize > 0
+        val reattach = pendingLaunchApplied || attachOnly || state != null
+        if (!reattach || !hasQueue) {
+            val restored = state?.getBundle("online")
+            val request = if (restored != null) Intent().putExtras(restored) else intent
+            val launch = if (state == null || restored != null) OnlineAudioLauncher.read(this, request) else null
+            val taskId = state?.getLong("task") ?: currentTaskId
+            if (launch == null && (taskId <= 0 || restored != null)) {
+                Toast.makeText(this, "无法恢复音频播放", Toast.LENGTH_SHORT).show()
+                finish()
+                return
             }
-        } else {
-            syncQueuesFromEngine(engine)
-            bindCurrentTrackUi(animate = false)
-            syncStageMotion(engine.isPlaying())
-            updateProgressUi()
+            val order = DownloadManager.SeasonSortOrder.entries.firstOrNull { it.name == state?.getString("sort") } ?: sortOrder
+            val play = state?.getBoolean("play") ?: true
+            engine.setPlayMode(playMode)
+            if (launch != null) {
+                engine.startOnline(launch, order, play)
+            } else {
+                val ids = state?.getString("local")?.let { key ->
+                    LaunchPayloads.read(this, key) { text -> text.split(',').mapNotNull { it.toLongOrNull() } }
+                }
+                engine.startLocal(taskId, order, ids, state?.getInt("segment") ?: 0, state?.getLong("time") ?: 0L, play)
+            }
         }
-        updateSkipButtonsState()
+        pendingLaunchApplied = true
+        engine.addListener(engineListener)
+        val snapshot = engine.snapshot()
+        engineListener.onSnapshotChanged(snapshot)
+        if (snapshot.queueSize == 0) {
+            finish()
+            return
+        }
+        syncStageMotion(engine.isPlaying())
+        handler.removeCallbacks(progressRunnable)
+        if (activityResumed) handler.post(progressRunnable)
     }
 
     private val engineListener = object : EngineListener {
@@ -1613,7 +1535,7 @@ class AudioPlayerActivity : Activity() {
             } else "local:${snapshot.localTaskId}"
             if (trackKey != lastBoundTrackKey) {
                 lastBoundTrackKey = trackKey
-                bindCurrentTrackUi(animate = false)
+                bindCurrentTrackUi(animate = trackSlide != 0, slideDir = trackSlide)
             }
             updateSkipButtonsState()
             updateProgressUi()
@@ -1634,56 +1556,48 @@ class AudioPlayerActivity : Activity() {
 
     /** 把引擎的队列同步回 Activity 的展示副本。 */
     private fun syncQueuesFromEngine(engine: AudioPlaybackEngine) {
-        // 提交期间引擎队列尚未建立，不能反向覆盖本次 Intent 的目标
-        if (submittingLaunch || !pendingLaunchApplied) return
-        if (isOnlineMode) {
-            onlineQueue.clear()
-            onlineQueue.addAll(engine.onlineQueueSnapshot())
-            currentOnlineEpisode = engine.currentOnlineEpisode()
-        } else {
-            playlist.clear()
-            playlist.addAll(engine.localQueueSnapshot())
-            currentTaskId = engine.currentLocalTaskId()
+        val trackChanged = currentTaskId != engine.currentLocalTaskId() || currentOnlineEpisode != engine.currentOnlineEpisode()
+        val queueChanged = displayedRevision !== engine.queueRevision
+        isOnlineMode = engine.isOnlineMode()
+        onlineLaunch = engine.onlineLaunch
+        currentOnlineEpisode = engine.currentOnlineEpisode()
+        currentTaskId = engine.currentLocalTaskId()
+        if (queueChanged) {
+            onlineQueue = if (isOnlineMode) engine.onlineQueueSnapshot() else emptyList()
+            playlist = if (isOnlineMode) emptyList() else engine.localQueueSnapshot()
+            displayedRevision = engine.queueRevision
         }
+        if (queueChanged || trackChanged) refreshQueueSheet?.invoke()
+        userWantsPlayback = engine.playWhenReady()
         sortOrder = engine.getSortOrder()
         playMode = engine.getPlayMode()
+        modeIcon.update(playMode, modeTint(playMode))
     }
 
-    /** 首次接入时提交播放请求：视频交接带起始位置，普通入口从头播。 */
-    private fun submitLaunchRequest(engine: AudioPlaybackEngine) {
-        val launch = onlineLaunch
-        // 必须在任何快照回调覆盖 currentTaskId 之前捕获本次请求的目标
-        val requestedTaskId = currentTaskId
-        val requestedSort = sortOrder
-        val requestedMode = playMode
-        if (launch != null) {
-            engine.setSortOrder(requestedSort)
-            engine.setPlayMode(requestedMode)
-            engine.startOnline(launch)
-        } else {
-            engine.setSortOrder(requestedSort)
-            engine.setPlayMode(requestedMode)
-            engine.startLocal(requestedTaskId, requestedSort.name, autoSavePlaylist)
+    private fun rememberPlayback(engine: AudioPlaybackEngine) {
+        if (savedThisPause || isFinishing || engine.snapshot().queueSize == 0) return
+        savedThisPause = true
+        recovery = Bundle().apply {
+            putBoolean("play", engine.playWhenReady())
+            putString("sort", engine.getSortOrder().name)
+            val launch = engine.onlineLaunch
+            if (launch != null) {
+                val now = launch.copy(entry = engine.currentOnlineEpisode() ?: launch.entry, startPositionMs = engine.positionMs())
+                putBundle("online", OnlineAudioLauncher.intent(this@AudioPlayerActivity, now).extras)
+            } else {
+                putLong("task", engine.currentLocalTaskId())
+                putInt("segment", engine.player.currentMediaItemIndex)
+                putLong("time", engine.positionMs())
+                val ids = engine.localQueueSnapshot().map { it.id }
+                putString("local", LaunchPayloads.put(this@AudioPlayerActivity, ids) { it.joinToString(",") })
+            }
         }
-        lastBoundTrackKey = if (isOnlineMode) {
-            "online:${currentOnlineEpisode?.bvid}:${currentOnlineEpisode?.cid}"
-        } else "local:$currentTaskId"
-        bindCurrentTrackUi(animate = false)
-        updateSkipButtonsState()
-        handler.removeCallbacks(progressRunnable)
-        handler.post(progressRunnable)
     }
 
-
-    /** 播放源构建已迁到引擎，这里只保证接入完成后有内容可播。 */
-    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun preparePlayerAndPlay(fadeIn: Boolean) {
-        playbackEngine ?: return
-    }
-
-    private fun playerSpinnerVisible(visible: Boolean) {
-        // 在线取流期间复用播放按钮的加载态提示，避免额外控件
-        if (::playBtn.isInitialized) playBtn.alpha = if (visible) 0.55f else 1f
+    override fun onSaveInstanceState(outState: Bundle) {
+        playbackEngine?.let(::rememberPlayback)
+        recovery?.let { outState.putBundle("audio_recovery", it) }
+        super.onSaveInstanceState(outState)
     }
 
     private fun updateProgressUi() {
@@ -1718,12 +1632,17 @@ class AudioPlayerActivity : Activity() {
         // 绑定播放服务：同进程私有 action，取回引擎实例
         val intent = android.content.Intent(this, AudioPlaybackService::class.java)
             .setAction(AudioPlaybackService.ACTION_LOCAL_BIND)
-        runCatching { bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE) }
+        serviceBound = runCatching { bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE) }.getOrDefault(false)
+        if (!serviceBound) {
+            Toast.makeText(this, "无法连接音频服务", Toast.LENGTH_SHORT).show()
+            finish()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        savedThisPause = false
         // 不覆盖通知栏/锁屏设定的播放意图，仅刷新 UI 与进度
         handler.post(progressRunnable)
         playbackEngine?.let {
@@ -1742,7 +1661,9 @@ class AudioPlayerActivity : Activity() {
 
     override fun onStop() {
         if (serviceBound) {
+            playbackEngine?.let(::rememberPlayback)
             playbackEngine?.removeListener(engineListener)
+            playbackEngine = null
             runCatching { unbindService(serviceConnection) }
             serviceBound = false
         }
@@ -1750,10 +1671,7 @@ class AudioPlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
-        volumeFadeAnimator?.cancel()
-        onlineRequest?.cancel()
-        onlineRequest = null
-        onlineGeneration++
+        refreshQueueSheet = null
         handler.removeCallbacksAndMessages(null)
         // 播放器与队列由服务持有，Activity 不释放
         super.onDestroy()
@@ -1761,8 +1679,7 @@ class AudioPlayerActivity : Activity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        setIntent(intent)
-        // 从通知栏点回已有页面：只刷新展示，不重走加载
+        // 通知栏只请求附着，保留最初的启动参数用于恢复。
         if (intent?.getBooleanExtra(EXTRA_ATTACH_ONLY, false) == true) {
             playbackEngine?.let {
                 isOnlineMode = it.isOnlineMode()
@@ -1952,7 +1869,7 @@ class AudioPlayerActivity : Activity() {
 
         fun setAnimating(active: Boolean) {
             shouldAnimate = active
-            if (active) startIfNeeded() else stopAndFreeze()
+            if (active && isAttachedToWindow) startIfNeeded() else stopAndFreeze()
         }
 
         private fun startIfNeeded() {
@@ -2156,7 +2073,6 @@ class AudioPlayerActivity : Activity() {
         private const val KEY_VISUAL_STYLE = "visual_style"
         private const val KEY_PLAY_MODE = "play_mode"
         private const val KEY_AUTO_SAVE_PLAYLIST = "auto_save_playlist"
-        private const val KEY_SAVED_PLAYLIST_IDS = "saved_playlist_ids"
 
         fun open(context: Context, taskId: Long, sortOrderName: String = DownloadManager.SeasonSortOrder.DEFAULT.name) {
             context.startActivity(Intent(context, AudioPlayerActivity::class.java).apply {

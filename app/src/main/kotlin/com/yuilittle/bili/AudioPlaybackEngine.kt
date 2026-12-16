@@ -60,11 +60,15 @@ internal class AudioPlaybackEngine(private val context: Context) {
 
     private var isOnline = false
     private var localQueue = ArrayList<DownloadManager.Task>()
+    var queueRevision = Any()
+        private set
     private var onlineSourceQueue = ArrayList<UgcEpisode>()
     private var onlineQueue = ArrayList<UgcEpisode>()
     private var currentLocalId = 0L
     private var currentEpisode: UgcEpisode? = null
-    private var onlineLaunch: OnlineAudioLaunch? = null
+    var onlineLaunch: OnlineAudioLaunch? = null
+        private set
+    private val prefs by lazy { context.getSharedPreferences("yuibili_audio_player", Context.MODE_PRIVATE) }
     private var sortOrder = DownloadManager.SeasonSortOrder.DEFAULT
     private var playMode = DownloadManager.LocalPlayMode.SEASON_SEQUENCE
     private var pendingStartMs = 0L
@@ -104,13 +108,6 @@ internal class AudioPlaybackEngine(private val context: Context) {
     private var lastError = ""
     private var stopped = false
 
-    @Volatile
-    var energyOverall = 0f
-        private set
-    @Volatile
-    var energyBass = 0f
-        private set
-
     private val spectrum = PcmSpectrum()
     private var spectrumEnabled = false
 
@@ -123,10 +120,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
     fun readSpectrum(out: FloatArray) = spectrum.read(out)
 
     init {
-        val analyzer = EnergyAudioProcessor(spectrum) { overall, bass ->
-            energyOverall = overall
-            energyBass = bass
-        }
+        val analyzer = EnergyAudioProcessor(spectrum)
         val renderers = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 ctx: Context,
@@ -207,28 +201,59 @@ internal class AudioPlaybackEngine(private val context: Context) {
     fun getPlayMode(): DownloadManager.LocalPlayMode = playMode
 
     fun setSortOrder(order: DownloadManager.SeasonSortOrder) {
+        if (!isOnline || onlineLaunch?.favorite != null) return
         sortOrder = order
-        if (isOnline) {
-            // 收藏夹队列保持原顺序，不参与排序
-            if (onlineLaunch?.favorite == null) {
-                onlineQueue = ArrayList(DownloadManager.sortEpisodes(onlineSourceQueue, sortOrder))
-            }
-        } else {
-            localQueue = ArrayList(DownloadManager.sortTasks(localQueue, sortOrder))
-        }
+        onlineQueue = ArrayList(DownloadManager.sortEpisodes(onlineSourceQueue, order))
+        queueRevision = Any()
         notifySnapshot()
+    }
+
+    fun setAutoSave(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_save_playlist", enabled).apply()
+        if (enabled) persistPlaylist() else prefs.edit().remove("saved_playlist_ids").apply()
+    }
+
+    private fun persistPlaylist() {
+        if (!isOnline && prefs.getBoolean("auto_save_playlist", false)) {
+            prefs.edit().putString("saved_playlist_ids", localQueue.joinToString(",") { it.id.toString() }).apply()
+        }
+    }
+
+    fun removeLocal(id: Long) {
+        if (isOnline || id == currentLocalId || localQueue.size <= 1) return
+        if (localQueue.removeAll { it.id == id }) {
+            queueRevision = Any()
+            persistPlaylist()
+            notifySnapshot()
+        }
+    }
+
+    fun appendLocal(ids: List<Long>): Int {
+        if (isOnline || localQueue.isEmpty()) return 0
+        val existing = localQueue.mapTo(HashSet()) { it.id }
+        val added = DownloadManager.resolveSavedAudioPlaylist(ids, DownloadManager.snapshot()).filter { existing.add(it.id) }
+        if (added.isNotEmpty()) {
+            localQueue.addAll(added)
+            queueRevision = Any()
+            persistPlaylist()
+            notifySnapshot()
+        }
+        return added.size
     }
 
     fun getSortOrder(): DownloadManager.SeasonSortOrder = sortOrder
 
     /** 本地音频入口：按合集/保存列表组队。 */
-    fun startLocal(taskId: Long, sortOrderName: String, autoSave: Boolean) {
+    fun startLocal(taskId: Long, order: DownloadManager.SeasonSortOrder, resumeIds: List<Long>?,
+                   segment: Int, positionMs: Long, play: Boolean) {
         cancelLoad()
+        queueRevision = Any()
+        onlineQueue.clear()
+        onlineSourceQueue.clear()
         isOnline = false
         onlineLaunch = null
         currentEpisode = null
-        sortOrder = runCatching { DownloadManager.SeasonSortOrder.valueOf(sortOrderName) }
-            .getOrDefault(DownloadManager.SeasonSortOrder.DEFAULT)
+        sortOrder = order
         val snap = DownloadManager.snapshot()
         val entry = snap.firstOrNull { it.id == taskId && it.type == DownloadManager.TYPE_AUDIO }
             ?.takeIf { it.playable() }
@@ -242,7 +267,13 @@ internal class AudioPlaybackEngine(private val context: Context) {
             }
         localQueue = ArrayList()
         currentLocalId = entry.id
-        if (entry.groupId.isNotBlank()) {
+        val ids = resumeIds ?: if (prefs.getBoolean("auto_save_playlist", false)) {
+            prefs.getString("saved_playlist_ids", null).orEmpty().split(',').mapNotNull { it.toLongOrNull() }
+        } else emptyList()
+        if (ids.isNotEmpty()) localQueue.addAll(DownloadManager.resolveSavedAudioPlaylist(ids, snap))
+        if (localQueue.isNotEmpty()) {
+            if (localQueue.none { it.id == taskId }) localQueue.add(entry)
+        } else if (entry.groupId.isNotBlank()) {
             val siblings = snap.filter {
                 it.groupId == entry.groupId && it.type == DownloadManager.TYPE_AUDIO &&
                     it.playable()
@@ -254,11 +285,14 @@ internal class AudioPlaybackEngine(private val context: Context) {
             localQueue.add(entry)
         }
         pendingStartMs = 0L
-        prepareLocal(entry)
+        persistPlaylist()
+        stallRetries = 0
+        prepareLocal(entry, segment, positionMs, play)
     }
 
     /** 在线入口：视频交接过来，从指定毫秒继续。 */
-    fun startOnline(launch: OnlineAudioLaunch) {
+    fun startOnline(launch: OnlineAudioLaunch, order: DownloadManager.SeasonSortOrder, play: Boolean) {
+        sortOrder = if (launch.favorite == null) order else DownloadManager.SeasonSortOrder.DEFAULT
         isOnline = true
         onlineLaunch = launch
         currentLocalId = 0L
@@ -266,25 +300,14 @@ internal class AudioPlaybackEngine(private val context: Context) {
         currentEpisode = launch.entry
         pendingStartMs = launch.startPositionMs.coerceAtLeast(0L)
         // 收藏夹队列优先：保持收藏夹原顺序，不应用排序
-        val favorite = launch.favorite
-        if (favorite != null) {
-            onlineSourceQueue = ArrayList(favorite.entries)
-            if (onlineSourceQueue.none { it.samePlaybackPart(launch.entry) }) {
-                onlineSourceQueue.add(0, launch.entry)
-            }
-            onlineQueue = ArrayList(onlineSourceQueue)
-        } else {
-            onlineSourceQueue = ArrayList(launch.season?.episodes.orEmpty())
-            if (onlineSourceQueue.none { it.samePlaybackPart(launch.entry) }) {
-                onlineSourceQueue.add(0, launch.entry)
-            }
-            onlineQueue = ArrayList(DownloadManager.sortEpisodes(onlineSourceQueue, sortOrder))
-        }
-        loadOnline(launch.entry, pendingStartMs)
+        onlineSourceQueue = launch.audioSourceQueue()
+        onlineQueue = ArrayList(DownloadManager.sortEpisodes(onlineSourceQueue, sortOrder))
+        queueRevision = Any()
+        loadOnline(launch.entry, pendingStartMs, play = play)
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun prepareLocal(task: DownloadManager.Task, resumeIndex: Int? = null, startMs: Long = 0L) {
+    private fun prepareLocal(task: DownloadManager.Task, resumeIndex: Int? = null, startMs: Long = 0L, play: Boolean? = null) {
         cancelLoad()
         if (resumeIndex == null) stallRetries = 0
         val metadata = MediaMetadata.Builder()
@@ -308,6 +331,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
             player.playWhenReady = true
         } else {
             player.setMediaSources(sources, resumeIndex.coerceIn(sources.indices), startMs)
+            if (play != null) player.playWhenReady = play
         }
         updateWatchdog()
         player.prepare()
@@ -354,7 +378,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
         return true
     }
 
-    private fun loadOnline(episode: UgcEpisode?, startMs: Long, recovering: Boolean = false) {
+    private fun loadOnline(episode: UgcEpisode?, startMs: Long, recovering: Boolean = false, play: Boolean = true) {
         val target = episode ?: return
         cancelLoad()
         currentEpisode = target
@@ -369,7 +393,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
         lastError = ""
         if (!recovering) {
             stallRetries = 0
-            player.playWhenReady = true
+            player.playWhenReady = play
         }
         // 收藏夹队列的 cid 为 0，需先拉详情补全才能取流
         if (target.cid <= 0L) {
@@ -389,6 +413,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
                     val srcIdx = onlineSourceQueue.indexOf(target)
                     if (srcIdx >= 0) onlineSourceQueue[srcIdx] = resolved
                     currentEpisode = resolved
+                    queueRevision = Any()
                     fetchAudio(resolved)
                     notifySnapshot()
                 }
@@ -475,6 +500,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
         currentLocalId = 0L
         currentEpisode = null
         onlineLaunch = null
+        queueRevision = Any()
         notifySnapshot()
     }
 
@@ -566,8 +592,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
         loadOnline(episode, 0L)
     }
 
-    private fun onlineIndex(): Int =
-        onlineQueue.indexOfFirst { currentEpisode?.let { cur -> it.samePlaybackPart(cur) } == true }
+    private fun onlineIndex(): Int = onlineQueue.audioIndex(currentEpisode)
 
     fun canSkipNext(): Boolean {
         if (isOnline) {

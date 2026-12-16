@@ -20,7 +20,6 @@ import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -83,7 +82,7 @@ internal class TabletSearchPageView(
     private lateinit var resultsList: ListView
     private lateinit var pgcHeader: LinearLayout
     private lateinit var pgcCount: TextView
-    private lateinit var pgcRow: LinearLayout
+    private lateinit var pgcRow: PgcHorizontalWindow
     private lateinit var skeletonOverlay: FrameLayout
     private lateinit var stateView: TextView
     private lateinit var pagingSpinner: BrandSpinnerView
@@ -162,12 +161,7 @@ internal class TabletSearchPageView(
         if (active == value && !sessionChanged) return
         if (sessionChanged) {
             session = BiliSessionStore.cookie()
-            restoring = true
-            input.setText("")
-            restoring = false
-            adapter.replace(emptyList())
-            bindPgcCards(emptyList())
-            resetToIdle()
+            resetToSearchEntry()
         }
         active = value
         if (value) {
@@ -202,9 +196,20 @@ internal class TabletSearchPageView(
         active && !activity.isFinishing && !activity.isDestroyed && gen == searchGen &&
             expectedSession == session && session == BiliSessionStore.cookie() && keyword == currentKeyword
 
+    fun resetToSearchEntry() {
+        restoring = true
+        input.setText("")
+        restoring = false
+        resetToIdle()
+        searchPage = 0
+        endReached = false
+        adapter.replace(emptyList())
+        idleScroll.scrollTo(0, 0)
+    }
+
     fun handleBack(): Boolean {
         if (showingResults) {
-            resetToIdle()
+            resetToSearchEntry()
             return true
         }
         return false
@@ -216,6 +221,7 @@ internal class TabletSearchPageView(
         pendingSuggest?.let(mainHandler::removeCallbacks)
         topScroller?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
+        pgcRow.submit(emptyList())
     }
 
     private fun buildUi() {
@@ -509,7 +515,10 @@ internal class TabletSearchPageView(
         }
         heading.addView(pgcCount)
         wrap.addView(heading)
-        val hScroll = object : HorizontalScrollView(activity) {
+        pgcRow = object : PgcHorizontalWindow(
+            activity, cardWidth = dp(10) + dp(58) + dp(156) + dp(12), gap = dp(10),
+            createCard = ::createPgcCard
+        ) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 // 直接限制分页器，保留中间 ListView 的纵向拦截。
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -521,17 +530,8 @@ internal class TabletSearchPageView(
                 }
                 return handled
             }
-        }.apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
         }
-        pgcRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        hScroll.addView(pgcRow, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
-        ))
-        wrap.addView(hScroll, LinearLayout.LayoutParams(
+        wrap.addView(pgcRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         return wrap
@@ -540,15 +540,19 @@ internal class TabletSearchPageView(
     private fun bindPgcCards(list: List<PgcMedia>) {
         pgcItems.clear()
         if (scope == TabletSearchScope.PUBLIC) pgcItems.addAll(list)
-        pgcRow.removeAllViews()
-        if (list.isEmpty() || scope != TabletSearchScope.PUBLIC) {
+        pgcRow.submit(pgcItems)
+        if (pgcItems.isEmpty()) {
             pgcHeader.visibility = View.GONE
             return
         }
+        pgcCount.text = "共 ${pgcItems.size} 部"
+        pgcHeader.visibility = View.VISIBLE
+    }
+
+    private fun createPgcCard(media: PgcMedia): PgcCard {
         val c = Ds.colors
-        pgcCount.text = "共 ${list.size} 部"
-        list.forEachIndexed { idx, media ->
-            val card = LinearLayout(activity).apply {
+        return PgcCard(activity).also { card ->
+            card.apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = Ds.card(activity, c.surface, c.lineSoft, Ds.Radius.control)
@@ -559,7 +563,7 @@ internal class TabletSearchPageView(
                     PgcDetailActivity.open(activity, media.seasonId)
                 }
             }
-            val poster = ImageView(activity).apply {
+            val poster = card.cover.apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(c.cover)
                 Ds.clipRounded(this, Ds.Radius.hairline)
@@ -594,11 +598,7 @@ internal class TabletSearchPageView(
                 })
             }
             card.addView(info, LinearLayout.LayoutParams(dp(156), LinearLayout.LayoutParams.WRAP_CONTENT))
-            pgcRow.addView(card, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { if (idx > 0) leftMargin = dp(10) })
         }
-        pgcHeader.visibility = View.VISIBLE
     }
 
     private fun refreshHistory() {
@@ -880,6 +880,7 @@ internal class TabletSearchPageView(
         pendingSuggest = null
         pendingScopedQuery = false
         pgcPending = false
+        bindPgcCards(emptyList())
         searchGen++
         currentKeyword = ""
         resumeFirst = false
@@ -895,7 +896,7 @@ internal class TabletSearchPageView(
         topButton.setShown(false, animate = false)
         topScroller?.cancel()
         filterRow.visibility = View.GONE
-        if (scope == TabletSearchScope.PUBLIC) filterRow.start("", page = 0)
+        if (scope == TabletSearchScope.PUBLIC) filterRow.start("", VideoFilters(), page = 0)
         resultStage.visibility = View.GONE
         idleScroll.visibility = View.VISIBLE
         suggestionBox.visibility = View.GONE
