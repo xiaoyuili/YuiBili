@@ -20,7 +20,7 @@ import android.widget.Toast
  * - 顶部真实空间占用统计卡片（通过 `DownloadManager.measureStorageBreakdown` 计算真实目录与设备存储）；
  * - 下方仅「视频」「音频」双标签，支持点击与左右滑动无缝切换（复用 `RootPager`）；
  * - 支持全选/取消全选批量删除（二次确认）以及长按条目的选项弹窗（重命名 / 删除，二次确认）；
- * - 单视频/单音频展示封面内嵌时长、标题、下载日期、真实占用；合集展示堆叠封面+居中集数角标、标题、日期、总占用。
+ * - 单视频/单音频展示封面内嵌时长、标题、下载日期、真实占用；分组展示堆叠封面、类型、标题、缓存进度与占用。
  */
 class DownloadPageView(
     context: Context,
@@ -57,6 +57,9 @@ class DownloadPageView(
         }
     }
 
+    private val tablet = LayoutMode.isTablet
+    private var columns = 1
+    private var tileCoverHeight = 0
     private var currentTab = if (initialTab == TAB_AUDIO) TAB_AUDIO else TAB_VIDEO
     private var selectionMode = false
     private val selectedEntryKeys = HashSet<String>()
@@ -133,6 +136,7 @@ class DownloadPageView(
     /** 供平板侧边栏隐藏/切换时显式暂停监听，避免隐藏下载页每 250ms 重建视图与扫目录。 */
     fun setActive(active: Boolean) {
         if (pageActive == active) return
+        if (!active && selectionMode) toggleSelectionMode(false)
         pageActive = active
         syncListenerRegistration()
         if (active && isAttachedToWindow) {
@@ -200,9 +204,13 @@ class DownloadPageView(
 
     private fun buildLayout() {
         val c = Ds.colors
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val root = object : LinearLayout(context) {
+            var adapt: ((Int) -> Unit)? = null
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                adapt?.invoke(MeasureSpec.getSize(widthMeasureSpec))
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply { orientation = LinearLayout.VERTICAL }
 
         // ── 顶栏 ──
         val topBar = LinearLayout(context).apply {
@@ -301,7 +309,7 @@ class DownloadPageView(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(8)
         })
-        root.addView(storageCard, LinearLayout.LayoutParams(
+        if (!tablet) root.addView(storageCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             leftMargin = dp(14); rightMargin = dp(14); topMargin = dp(4); bottomMargin = dp(6)
         })
@@ -339,15 +347,69 @@ class DownloadPageView(
             background = Ds.pill(context, c.accent)
         }
         tabRow.addView(tabIndicator, FrameLayout.LayoutParams(dp(28), dp(3), Gravity.BOTTOM or Gravity.START))
-        root.addView(tabRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        root.addView(View(context).apply { setBackgroundColor(c.lineSoft) },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(context)))
+        if (tablet) {
+            topBar.setPadding(dp(if (onClose == null) 12 else 4), dp(8), dp(12), dp(8))
+            storageCard.removeAllViews()
+            storageCard.orientation = LinearLayout.HORIZONTAL
+            storageCard.gravity = Gravity.CENTER_VERTICAL
+            storageCard.isBaselineAligned = false
+            storageCard.background = null
+            storageCard.setPadding(dp(20), dp(12), dp(20), dp(12))
+            storagePrimaryText.textSize = 12f
+            storagePrimaryText.setTextColor(c.muted)
+            storageCard.addView(storageHead, LinearLayout.LayoutParams(-2, -2))
+            storageCard.addView(storageBar, LinearLayout.LayoutParams(0, dp(5), 1f).apply {
+                marginStart = dp(12); marginEnd = dp(12)
+            })
+            storageCard.addView(storageDetailText, LinearLayout.LayoutParams(-2, -2))
+            storageDetailText.textSize = 12f
+            tabRow.setPadding(0, 0, 0, 0)
+            tabRow.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+                if (r - l != oldR - oldL) positionIndicator(currentTab.toFloat())
+            }
+            for (label in listOf(tabVideoLabel, tabAudioLabel)) {
+                label.minimumHeight = dp(48)
+                label.textSize = 16f
+                label.isFocusable = true
+                Ds.bindPressFeedback(label)
+            }
+            root.addView(View(context).apply { setBackgroundColor(c.lineSoft) }, LinearLayout.LayoutParams(-1, Ds.hairline(context)))
+            var inline: Boolean? = null
+            root.adapt = adapt@{ available ->
+                if (available <= 0) return@adapt
+                val scale = resources.configuration.fontScale.coerceAtLeast(1f)
+                val wide = available >= dp(600) * scale
+                if (inline != wide) {
+                    inline = wide
+                    (tabRow.parent as? LinearLayout)?.removeView(tabRow)
+                    if (wide) {
+                        topBar.addView(tabRow, 2, LinearLayout.LayoutParams((dp(208) * scale).toInt(), -2))
+                    } else {
+                        root.addView(tabRow, 1, LinearLayout.LayoutParams(-1, -2))
+                    }
+                    storageHead.visibility = if (wide) VISIBLE else GONE
+                }
+                val gridWidth = available - 2 * dp(20) + dp(12)
+                val count = (gridWidth / (dp(194) * scale.coerceAtMost(1.25f))).toInt().coerceAtLeast(1)
+                // 各列均分时可能相差一个像素，封面高度统一按整行计算。
+                tileCoverHeight = ((gridWidth / count - dp(12) - 2 * dp(2)) * 9 / 16).coerceAtLeast(1)
+                if (count != columns) {
+                    columns = count
+                    renderList(videoListContainer, videoEntries, DownloadManager.TYPE_VIDEO)
+                    renderList(audioListContainer, audioEntries, DownloadManager.TYPE_AUDIO)
+                }
+            }
+        } else {
+            root.addView(tabRow, LinearLayout.LayoutParams(-1, -2))
+            root.addView(View(context).apply { setBackgroundColor(c.lineSoft) },
+                LinearLayout.LayoutParams(-1, Ds.hairline(context)))
+        }
 
         // ── 双标签横滑列表容器 ──
         videoListContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(88))
+            val gutter = dp(if (tablet) 20 else 14)
+            setPadding(gutter, dp(12), gutter, dp(88))
         }
         videoScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
@@ -357,7 +419,8 @@ class DownloadPageView(
 
         audioListContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(88))
+            val gutter = dp(if (tablet) 20 else 14)
+            setPadding(gutter, dp(12), gutter, dp(88))
         }
         audioScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
@@ -383,6 +446,7 @@ class DownloadPageView(
         root.addView(pager, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
+        if (tablet) root.addView(storageCard, LinearLayout.LayoutParams(-1, -2))
         val rootParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         addView(root, rootParams)
 
@@ -532,7 +596,9 @@ class DownloadPageView(
         val total = stats.deviceTotalBytes.coerceAtLeast(1L)
 
         storagePrimaryText.text = "应用占用 ${DownloadUiShared.formatBytes(appUsed)} · 私有下载 ${DownloadUiShared.formatBytes(cacheUsed)}"
-        storageDetailText.text = "本机已用 ${DownloadUiShared.formatBytes(stats.deviceUsedBytes)} · 剩余可用 ${DownloadUiShared.formatBytes(avail)} / 共 ${DownloadUiShared.formatBytes(total)}"
+        storageDetailText.text = if (tablet) {
+            "可用 ${DownloadUiShared.formatBytes(avail)}  /  总容量 ${DownloadUiShared.formatBytes(total)}"
+        } else "本机已用 ${DownloadUiShared.formatBytes(stats.deviceUsedBytes)} · 剩余可用 ${DownloadUiShared.formatBytes(avail)} / 共 ${DownloadUiShared.formatBytes(total)}"
         storageBar.setData(
             deviceTotal = total,
             appBytes = appUsed,
@@ -548,11 +614,24 @@ class DownloadPageView(
             return
         }
 
-        val rowHeight = dp(88)
-        val useTwoCols = LayoutMode.isWideScreen(context)
+        val rowHeight = LinearLayout.LayoutParams.WRAP_CONTENT
 
         fun buildEntryCard(entry: DisplayEntry): View {
             val selected = entry.entryKey in selectedEntryKeys
+            fun openGroup(group: DisplayEntry.Season) {
+                context.startActivity(Intent(context, DownloadSeasonActivity::class.java).apply {
+                    putExtra(DownloadSeasonActivity.EXTRA_GROUP_ID, group.groupId)
+                    putExtra(DownloadSeasonActivity.EXTRA_MEDIA_TYPE, group.mediaType)
+                })
+            }
+            if (tablet) {
+                val group = (entry as? DisplayEntry.Season)?.tasks
+                val first = group?.first() ?: (entry as DisplayEntry.Single).task
+                return DownloadUiShared.tabletTile(context, first, group, { tileCoverHeight }, selectionMode, selected, {
+                    if (selectionMode) toggleEntrySelected(entry.entryKey)
+                    else if (entry is DisplayEntry.Season) openGroup(entry) else openTask(first)
+                }, { showEntryOptions(entry) })
+            }
             return when (entry) {
                 is DisplayEntry.Single -> DownloadUiShared.buildSingleTaskCardContent(
                     context = context,
@@ -570,18 +649,14 @@ class DownloadPageView(
                     selectionMode = selectionMode,
                     isSelected = selected,
                     onToggleSelect = { toggleEntrySelected(entry.entryKey) },
-                    onBodyClick = {
-                        context.startActivity(Intent(context, DownloadSeasonActivity::class.java).apply {
-                            putExtra(DownloadSeasonActivity.EXTRA_GROUP_ID, entry.groupId)
-                            putExtra(DownloadSeasonActivity.EXTRA_MEDIA_TYPE, entry.mediaType)
-                        })
-                    },
+                    onBodyClick = { openGroup(entry) },
                     onLongClick = { showEntryOptions(entry) }
                 )
             }
         }
 
-        if (!useTwoCols) {
+        val rowColumns = columns
+        if (rowColumns == 1) {
             for (entry in entries) {
                 container.addView(buildEntryCard(entry), LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, rowHeight
@@ -590,22 +665,15 @@ class DownloadPageView(
             return
         }
 
-        // 平板宽屏双列网格：充分铺满工作台宽度
-        var i = 0
-        while (i < entries.size) {
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-            val left = buildEntryCard(entries[i])
-            row.addView(left, LinearLayout.LayoutParams(0, rowHeight, 1f).apply { rightMargin = dp(12) })
-            if (i + 1 < entries.size) {
-                val right = buildEntryCard(entries[i + 1])
-                row.addView(right, LinearLayout.LayoutParams(0, rowHeight, 1f))
-            } else {
-                row.addView(View(context), LinearLayout.LayoutParams(0, rowHeight, 1f))
+        for (start in entries.indices step rowColumns) {
+            val row = LinearLayout(context).apply { isBaselineAligned = false }
+            repeat(rowColumns) { column ->
+                val card = entries.getOrNull(start + column)?.let(::buildEntryCard) ?: View(context)
+                row.addView(card, LinearLayout.LayoutParams(0, rowHeight, 1f).apply {
+                    if (column > 0) marginStart = dp(12)
+                })
             }
-            container.addView(row, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) })
-            i += 2
+            container.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         }
     }
 
@@ -623,7 +691,7 @@ class DownloadPageView(
                 gravity = Gravity.CENTER
             })
             addView(TextView(context).apply {
-                text = "在视频详情页点「下载」即可将单视频、纯音频或整个合集缓存到本地"
+                text = "在视频详情页点「下载」即可缓存视频或音频"
                 textSize = 12.5f
                 setTextColor(c.muted)
                 gravity = Gravity.CENTER
@@ -640,7 +708,9 @@ class DownloadPageView(
     private fun toggleSelectionMode(enable: Boolean) {
         selectionMode = enable
         if (!enable) selectedEntryKeys.clear()
-        refreshAll(DownloadManager.snapshot(), remeasureStorage = false)
+        renderList(videoListContainer, videoEntries, DownloadManager.TYPE_VIDEO)
+        renderList(audioListContainer, audioEntries, DownloadManager.TYPE_AUDIO)
+        updateSelectionChrome()
     }
 
     private fun showEntryOptions(entry: DisplayEntry) {
@@ -654,7 +724,7 @@ class DownloadPageView(
             onRename = {
                 DownloadUiShared.showRenameDialog(
                     context = context,
-                    dialogTitle = if (entry is DisplayEntry.Season) "重命名合集" else "重命名",
+                    dialogTitle = if (entry is DisplayEntry.Season) "重命名${DownloadUiShared.groupKind(entry.groupId).label}" else "重命名",
                     currentName = currentTitle
                 ) { nextName ->
                     when (entry) {
@@ -731,9 +801,11 @@ class DownloadPageView(
                 msg = "确定要删除「${entry.task.title}」的本地缓存文件吗？删除后无法恢复。"
             }
             is DisplayEntry.Season -> {
-                val gTitle = entry.tasks.firstOrNull()?.groupTitle?.ifBlank { "该合集" } ?: "该合集"
-                title = "确认删除合集"
-                msg = "确定要删除合集「$gTitle」下的全部 ${entry.tasks.size} 个本地缓存文件吗？删除后无法恢复。"
+                val label = DownloadUiShared.groupKind(entry.groupId).label
+                val first = entry.tasks.first()
+                val gTitle = first.groupTitle.ifBlank { first.title }
+                title = "确认删除$label"
+                msg = "确定要删除${label}「$gTitle」下的全部 ${entry.tasks.size} 个本地缓存文件吗？删除后无法恢复。"
             }
         }
         DownloadUiShared.showConfirmDeleteDialog(context, title, msg, entry.taskIds) {
@@ -755,8 +827,7 @@ class DownloadPageView(
             ids
         ) {
             DownloadManager.deleteMany(ids)
-            selectedEntryKeys.clear()
-            selectionMode = false
+            toggleSelectionMode(false)
             Toast.makeText(context, "已删除 ${ids.size} 项缓存", Toast.LENGTH_SHORT).show()
         }
     }

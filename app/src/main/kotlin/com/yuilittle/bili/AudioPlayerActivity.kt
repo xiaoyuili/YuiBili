@@ -294,7 +294,7 @@ class AudioPlayerActivity : Activity() {
         currentOnlineEpisode = launch.entry
         onlineSourceQueue.clear()
         launch.season?.episodes?.let { onlineSourceQueue.addAll(it) }
-        if (onlineSourceQueue.none { it.sameAsEpisode(launch.entry) }) {
+        if (onlineSourceQueue.none { it.samePlaybackPart(launch.entry) }) {
             onlineSourceQueue.add(0, launch.entry)
         }
         onlineQueue.clear()
@@ -302,17 +302,11 @@ class AudioPlayerActivity : Activity() {
         return onlineQueue.isNotEmpty()
     }
 
-    /** 收藏夹队列的 cid 可能为 0，因此优先按 bvid 比较。 */
-    private fun UgcEpisode.sameAsEpisode(other: UgcEpisode): Boolean =
-        if (bvid.isNotBlank() && other.bvid.isNotBlank()) bvid == other.bvid
-        else if (cid > 0L) cid == other.cid
-        else aid > 0L && aid == other.aid
-
     private fun sortOnlineQueue(): List<UgcEpisode> =
         DownloadManager.sortEpisodes(onlineSourceQueue, sortOrder)
 
     private fun currentOnlineIndex(): Int = onlineQueue.indexOfFirst {
-        currentOnlineEpisode?.let { cur -> it.sameAsEpisode(cur) } == true
+        currentOnlineEpisode?.let { cur -> it.samePlaybackPart(cur) } == true
     }
 
     private fun loadSavedPlaylistIds(): List<Long> {        val raw = prefs.getString(KEY_SAVED_PLAYLIST_IDS, "").orEmpty()
@@ -1046,7 +1040,7 @@ class AudioPlayerActivity : Activity() {
             if (isOnlineMode) {
                 headCount.text = "播放列表（${onlineQueue.size}）"
                 onlineQueue.forEachIndexed { idx, ep ->
-                    val isCurrent = currentOnlineEpisode?.sameAsEpisode(ep) == true
+                    val isCurrent = currentOnlineEpisode?.samePlaybackPart(ep) == true
                     val row = buildQueueRow(
                         index = idx,
                         title = ep.title.ifBlank { "未命名音频" },
@@ -1606,7 +1600,7 @@ class AudioPlayerActivity : Activity() {
 
     /** 在线切集：命令交给引擎，UI 由引擎快照回调刷新。 */
     private fun switchOnlineEpisode(target: UgcEpisode, slideDir: Int) {
-        if (currentOnlineEpisode?.sameAsEpisode(target) == true) return
+        if (currentOnlineEpisode?.samePlaybackPart(target) == true) return
         currentOnlineEpisode = target
         userWantsPlayback = true
         bindCurrentTrackUi(animate = true, slideDir = slideDir)

@@ -54,7 +54,8 @@ data class VideoItem(
     val charge: Boolean = false,
     /** 历史记录观看进度（秒）：-1 表示已看完，0 表示未记录或刚开头，>0 为已观看秒数。 */
     val watchProgressSec: Long = 0L,
-    val creators: List<VideoCreator> = emptyList()
+    val creators: List<VideoCreator> = emptyList(),
+    val partSeason: UgcSeason? = null
 )
 
 data class VideoCreator(
@@ -2279,9 +2280,8 @@ object BiliApi {
                 episodes = episodes,
                 isMultiPage = false
             )
-        } ?: run {
-            // 另一种常见合集形态：同一个 BV 下的多 P，详情接口只返回 pages[]，
-            // 不会返回 ugc_season。它也必须进入合集分集 UI 和下载选择器。
+        }
+        val partSeason = run {
             val pages = source.optJSONArray("pages") ?: JSONArray()
             if (pages.length() <= 1) {
                 null
@@ -2291,6 +2291,7 @@ object BiliApi {
                 val episodes = ArrayList<UgcEpisode>()
                 for (index in 0 until pages.length()) {
                     val page = pages.optJSONObject(index) ?: continue
+                    if (page.optLong("cid") <= 0L) continue
                     episodes += UgcEpisode(
                         bvid = rootBvid,
                         aid = rootAid,
@@ -2304,12 +2305,13 @@ object BiliApi {
                         charge = charge
                     )
                 }
-                if (episodes.isEmpty()) null else UgcSeason(
+                val distinct = episodes.distinctBy { it.cid }
+                if (distinct.size < 2) null else UgcSeason(
                     id = rootAid.takeIf { it > 0L }
                         ?: rootBvid.hashCode().toLong(),
                     title = title,
                     cover = normalizeUrl(source.optString("pic")),
-                    episodes = episodes,
+                    episodes = distinct,
                     isMultiPage = true
                 )
             }
@@ -2353,7 +2355,8 @@ object BiliApi {
             rcmdReason = rcmdReason,
             likes = stat?.optLong("like", 0L) ?: 0L,
             liked = liked,
-            season = normalizedSeason ?: season,
+            season = normalizedSeason ?: partSeason,
+            partSeason = partSeason,
             charge = charge || (normalizedSeason?.episodes?.any { it.charge } == true)
         )
     }

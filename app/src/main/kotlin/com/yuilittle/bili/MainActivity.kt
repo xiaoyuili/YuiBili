@@ -37,6 +37,8 @@ class MainActivity : Activity() {
     private var tabletRail: TabletRailNav? = null
     private var tabletStage: TabletVerticalStage? = null
     private val pages = arrayOfNulls<View>(2)
+    private var restoredAccountSection: String? = null
+    private var restoredLoginTab = -1
     private var currentPage = HOME
     private var currentTabletDest = TabletRailNav.DEST_HOME
     private var refreshOnEntry = true
@@ -83,6 +85,12 @@ class MainActivity : Activity() {
         currentTabletDest = savedInstanceState?.getInt(STATE_TABLET_DEST, TabletRailNav.DEST_HOME)
             ?.coerceIn(0, TabletRailNav.DEST_COUNT - 1)
             ?: if (destinationFor(intent) == PROFILE) TabletRailNav.DEST_PROFILE else TabletRailNav.DEST_HOME
+        restoredAccountSection = savedInstanceState?.getString(STATE_ACCOUNT_SECTION)
+        restoredLoginTab = savedInstanceState?.getInt(STATE_LOGIN_TAB, -1) ?: -1
+        if (savedInstanceState != null && savedInstanceState.getBoolean(STATE_ACCOUNT_VISIBLE)) {
+            currentPage = PROFILE
+            currentTabletDest = TabletRailNav.DEST_PROFILE
+        }
         configureSystemBars()
 
         val root = FrameLayout(this).apply {
@@ -150,6 +158,7 @@ class MainActivity : Activity() {
         pageHost = pager
         pager.setOnPageSelectedListener { index ->
             currentPage = index
+            updateDockVisibility()
             if (!pager.isTransitioning()) updateActivePage()
             bottomNavigation?.setSelectedIndex(index)
         }
@@ -239,7 +248,7 @@ class MainActivity : Activity() {
         TabletRailNav.DEST_HISTORY -> TabletHistoryPageView(this, restoredHistory.also { restoredHistory = null }) {
             showTabletDestination(TabletRailNav.DEST_HISTORY_SEARCH, animate = true)
         }
-        else -> AccountPageView(this).also { pages[PROFILE] = it }
+        else -> createAccountPage().also { pages[PROFILE] = it }
     }
 
     private fun toggleDarkModeFromRail(next: Boolean) {
@@ -307,6 +316,7 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (accountVisible() && (pages[PROFILE] as? AccountPageView)?.handleBack() == true) return
         if (builtAsTablet) {
             val curView = tabletStage?.getPage(currentTabletDest)
             if (curView is TabletSearchPageView) {
@@ -479,6 +489,9 @@ class MainActivity : Activity() {
     override fun onRetainNonConfigurationInstance(): Any? = if (builtAsTablet) retainedTabletState ?: snapshotTabletState() else null
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(STATE_ACCOUNT_VISIBLE, accountVisible())
+        outState.putInt(STATE_LOGIN_TAB, (pages[PROFILE] as? AccountPageView)?.loginTab ?: restoredLoginTab)
+        outState.putString(STATE_ACCOUNT_SECTION, (pages[PROFILE] as? AccountPageView)?.currentSection ?: restoredAccountSection)
         outState.putInt(STATE_CURRENT_PAGE, currentPage)
         outState.putInt(STATE_TABLET_DEST, currentTabletDest)
         val home = (if (builtAsTablet) tabletStage?.getPage(TabletRailNav.DEST_HOME) else pages[HOME]) as? HomeFeedView
@@ -499,7 +512,21 @@ class MainActivity : Activity() {
 
     private fun createRootPage(index: Int): View = when (index) {
         HOME -> HomeFeedView(this, refreshOnEntry, restoredHomeState).also { restoredHomeState = null }
-        else -> AccountPageView(this)
+        else -> createAccountPage()
+    }
+
+    private fun accountVisible() = if (builtAsTablet) currentTabletDest == TabletRailNav.DEST_PROFILE else currentPage == PROFILE
+
+    private fun updateDockVisibility(loginOpen: Boolean = ((pages[PROFILE] as? AccountPageView)?.loginTab ?: -1) >= 0) {
+        bottomNavigation?.visibility = if (currentPage == PROFILE && loginOpen) View.GONE else View.VISIBLE
+    }
+
+    private fun createAccountPage() = AccountPageView(this).also {
+        if (!builtAsTablet) it.onLoginVisibilityChanged = ::updateDockVisibility
+        it.restoreSection(restoredAccountSection)
+        if (builtAsTablet || restoredAccountSection == null) it.openLogin(restoredLoginTab)
+        restoredLoginTab = -1
+        restoredAccountSection = null
     }
 
     /** 根页面切换：底栏点击与左右滑动走同一个滑动容器。 */
@@ -513,6 +540,7 @@ class MainActivity : Activity() {
         if (destination == HOME) (pages[HOME] as? HomeFeedView)?.prepareVisible()
         val previous = currentPage
         currentPage = destination
+        updateDockVisibility()
         bottomNavigation?.setSelectedIndex(destination)
         tabletRail?.setSelectedDestination(destination)
         (pageHost as? RootPager)?.showPage(destination, animate = !reducedMotion)
@@ -755,6 +783,9 @@ class MainActivity : Activity() {
     private companion object {
         const val HOME = 0
         const val PROFILE = 1
+        const val STATE_LOGIN_TAB = "account_login_tab"
+        const val STATE_ACCOUNT_SECTION = "account_section"
+        const val STATE_ACCOUNT_VISIBLE = "account_visible"
         const val STATE_CURRENT_PAGE = "main_current_page"
         const val STATE_TABLET_DEST = "main_tablet_dest"
         const val STATE_HOME = "main_home_state"

@@ -84,12 +84,17 @@ import kotlin.math.sin
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -152,6 +157,8 @@ class VideoDetailActivity : Activity() {
     /** 本地下载文件播放模式：支持音视频播放、离线合集分集列表、4 种播放模式。 */
     private var isLocalMode = false
     private var localTaskId = 0L
+    // null 表示尚未重建，空串表示解码器未报告名称。就绪和切后台均不重置次数。
+    private var failedLocalDecoder: String? = null
     private var localSortOrder = DownloadManager.SeasonSortOrder.DEFAULT
     private var localPlayMode = DownloadManager.LocalPlayMode.SEASON_SEQUENCE
     private var localPlaylist: List<DownloadManager.Task> = emptyList()
@@ -185,6 +192,22 @@ class VideoDetailActivity : Activity() {
     private var seasonDrawerItems: List<FullscreenSeasonItem> = emptyList()
     /** 切集请求进行中 currentDetail 会置空，用该缓存保证抽屉仍可展开。 */
     private var cachedSeason: UgcSeason? = null
+    private var useParts = false
+    private var drawerTabs: LinearLayout? = null
+    private val activeParts get() = if (useParts) currentDetail?.partSeason else null
+    private val outerQueue get() = favoritePlayback?.entries ?: cachedSeason?.episodes.orEmpty()
+    private val onlineQueue get() = activeParts?.episodes ?: outerQueue
+    private val dualQueue get() = currentDetail?.partSeason != null && outerQueue.isNotEmpty()
+    private val outerLabel get() = if (favoritePlayback != null) "收藏夹" else "合集"
+    private val queueLabel get() = when {
+        isLocalMode -> when (localPlaylist.firstOrNull()?.groupId?.substringBefore('-')) {
+            "parts" -> "分集"
+            "fav" -> "收藏夹"
+            else -> "合集"
+        }
+        activeParts != null -> "分集"
+        else -> outerLabel
+    }
     private var isFullscreen = false
     private var currentStream: BiliPlayUrl.DashStream? = null
     private var streamSession = ""
@@ -228,7 +251,7 @@ class VideoDetailActivity : Activity() {
     private lateinit var playerSkipHint: TextView
     private val hideSkipHint = Runnable { if (::playerSkipHint.isInitialized) playerSkipHint.visibility = View.GONE }
     private var speedPopup: PopupWindow? = null
-    private var introPlayMode: TextView? = null
+    private var introPlayMode: EpisodeModeButton? = null
     private var drawerPlayMode: PlayModeIconView? = null
     private var drawerPlayModeButton: View? = null
     private var drawerModePopup: PopupWindow? = null
@@ -256,8 +279,8 @@ class VideoDetailActivity : Activity() {
     private var controlsVisible = true
     private var controlsAnimating = false
     private var controlsHideRunnable: Runnable? = null
-    private val speeds = floatArrayOf(0.5f, 1.0f, 1.25f, 1.5f, 2.0f)
-    private var speedIndex = 1
+    private lateinit var speeds: FloatArray
+    private var speedIndex = -1
     private var isSeeking = false
     private var seekWasPlaying = false
     private var normalSpeed = 1.0f
@@ -407,7 +430,10 @@ class VideoDetailActivity : Activity() {
         expandedCreatorBvid = savedInstanceState?.getString("expanded_creator_bvid")
         userWantsPlayback = savedInstanceState?.getBoolean(STATE_PLAY_WHEN_READY, true) ?: true
         restoreEndedState = savedInstanceState?.getBoolean(STATE_PLAY_ENDED) ?: false
-        speedIndex = savedInstanceState?.getInt(STATE_SPEED_INDEX)?.coerceIn(speeds.indices) ?: 1
+        val playbackSpeeds = PlaybackSpeeds.load(this)
+        speeds = playbackSpeeds.values
+        speedIndex = savedInstanceState?.getInt(STATE_SPEED_INDEX, -1)
+            ?.takeIf { it in speeds.indices } ?: playbackSpeeds.defaultIndex
         localTaskId = savedInstanceState?.getLong(EXTRA_LOCAL_TASK_ID, intent.getLongExtra(EXTRA_LOCAL_TASK_ID, 0L))
             ?: intent.getLongExtra(EXTRA_LOCAL_TASK_ID, 0L)
         localSortOrder = runCatching {
@@ -422,8 +448,10 @@ class VideoDetailActivity : Activity() {
             )
         }.getOrDefault(DownloadManager.LocalPlayMode.SEASON_SEQUENCE)
         isLocalMode = localTaskId > 0L
+        if (isLocalMode) failedLocalDecoder = savedInstanceState?.getString("failed_local_decoder")
         // 重建时队列仍来自 Intent，但应恢复当前分集，而非队列最初的入口项。
         favoritePlayback = FavoritePlaybackLauncher.read(intent)
+        useParts = savedInstanceState?.getBoolean("queue_parts", favoritePlayback == null) ?: (favoritePlayback == null)
         val savedPosition = savedInstanceState?.takeIf { it.containsKey(STATE_PLAY_POSITION) }?.getLong(STATE_PLAY_POSITION)
         favoritePlayback?.takeIf { savedPosition == null }?.let { fav ->
             val entry = fav.entries.getOrNull(fav.startIndex) ?: fav.entries.first()
@@ -748,7 +776,7 @@ class VideoDetailActivity : Activity() {
             text = "${speeds[speedIndex]}x"; textSize = 11f
             setTextColor(Color.WHITE); typeface = Ds.body(bold = true)
             fontFeatureSettings = "tnum"
-            maxLines = 1
+            setSingleLine()
             includeFontPadding = false
             gravity = Gravity.CENTER
             setPadding(dp(6), dp(4), dp(6), dp(4))
@@ -1197,7 +1225,7 @@ class VideoDetailActivity : Activity() {
         }
     }.apply {
         isClickable = true
-        contentDescription = "合集列表"
+        contentDescription = "选集列表"
         visibility = View.GONE
         Ds.bindPressFeedback(this, 0.88f)
         setOnClickListener { openSeasonDrawer() }
@@ -1598,7 +1626,7 @@ class VideoDetailActivity : Activity() {
         header.addView(drawerPlayModeButton, LinearLayout.LayoutParams(dp(48), dp(48)))
         header.addView(FrameLayout(this).apply {
             isFocusable = true
-            contentDescription = "关闭合集"
+            contentDescription = "关闭选集"
             addView(Ds.closeIcon(this@VideoDetailActivity, 0xB3FFFFFF.toInt(), 1.7f),
                 FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
             setOnClickListener { closeSeasonDrawer() }
@@ -1608,6 +1636,7 @@ class VideoDetailActivity : Activity() {
         panel.addView(View(this).apply { setBackgroundColor(0x1FFFFFFF) },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(this)))
 
+        drawerTabs = LinearLayout(this).also { panel.addView(it, LinearLayout.LayoutParams(-1, -2)) }
         val drawerAdapter = seasonDrawerAdapter()
         seasonDrawerAdapter = drawerAdapter
         val list = ListView(this).apply {
@@ -1672,7 +1701,7 @@ class VideoDetailActivity : Activity() {
             val titleTv = row.findViewWithTag<TextView>("title")
             val accent = 0xFFF27D9E.toInt()
             // 收藏夹态不写 P 编号，当前项前改用动态音柱图标
-            val inFavorite = favoritePlayback != null
+            val inFavorite = favoritePlayback != null && activeParts == null
             labelTv.text = if (inFavorite) "" else item.label
             labelTv.setCompoundDrawablesWithIntrinsicBounds(
                 if (inFavorite && item.isCurrent) PlayingBarsDrawable(0xFFF27D9E.toInt(), dp(11)) else null,
@@ -1707,21 +1736,9 @@ class VideoDetailActivity : Activity() {
         }
     }
 
-    private fun hasFullscreenSeason(): Boolean = collectSeasonItems().size > 1
+    private fun hasFullscreenSeason(): Boolean = if (isLocalMode) localPlaylist.size > 1 else dualQueue || onlineQueue.size > 1
 
     private fun collectSeasonItems(): List<FullscreenSeasonItem> {
-        // 收藏夹播放态：列表以收藏夹为准，屏蔽视频自身的 ugc_season
-        favoritePlayback?.let { fav ->
-            val currentIdx = fav.entries.playingIndex(currentBvid, currentAid, currentCid)
-            return fav.entries.mapIndexed { index, episode ->
-                FullscreenSeasonItem(
-                    label = "${index + 1}",
-                    title = episode.title,
-                    episode = episode,
-                    isCurrent = index == currentIdx
-                )
-            }
-        }
         if (isLocalMode) {
             return localPlaylist.mapIndexed { index, task ->
                 FullscreenSeasonItem(
@@ -1732,11 +1749,11 @@ class VideoDetailActivity : Activity() {
                 )
             }
         }
-        val episodes = (currentDetail?.season ?: cachedSeason)?.episodes.orEmpty()
-        val currentIndex = episodes.playingIndex(currentBvid, currentAid, currentCid)
+        val episodes = onlineQueue
+        val currentIndex = episodes.queueIndex(currentBvid, currentAid, currentCid)
         return episodes.mapIndexed { index, episode ->
             FullscreenSeasonItem(
-                label = "P${index + 1}",
+                label = if (activeParts != null) "P${index + 1}" else "${index + 1}",
                 title = episode.title,
                 episode = episode,
                 isCurrent = index == currentIndex
@@ -1756,8 +1773,8 @@ class VideoDetailActivity : Activity() {
             if (idx < 0 || idx >= localPlaylist.lastIndex) return null
             return NextSeasonTarget.Local(localPlaylist[idx + 1].id)
         }
-        val episodes = favoritePlayback?.entries ?: (currentDetail?.season ?: cachedSeason)?.episodes.orEmpty()
-        val idx = episodes.playingIndex(currentBvid, currentAid, currentCid)
+        val episodes = onlineQueue
+        val idx = episodes.queueIndex(currentBvid, currentAid, currentCid)
         if (episodes.size <= 1 || idx !in 0 until episodes.lastIndex) return null
         return NextSeasonTarget.Online(episodes[idx + 1])
     }
@@ -1797,8 +1814,9 @@ class VideoDetailActivity : Activity() {
         if (!seasonDrawerOpen) return
         seasonDrawerItems = collectSeasonItems()
         val currentIndex = seasonDrawerItems.indexOfFirst { it.isCurrent }
-        seasonDrawerTitleText?.text = favoritePlayback?.folderName?.takeIf { it.isNotBlank() } ?: "合集"
-        val unit = if (favoritePlayback != null) "个" else "集"
+        bindDrawerTabs()
+        seasonDrawerTitleText?.text = queueLabel
+        val unit = if (activeParts != null) "P" else "集"
         seasonDrawerCountText?.text = if (currentIndex >= 0) {
             "${currentIndex + 1}/${seasonDrawerItems.size}"
         } else "共 ${seasonDrawerItems.size} $unit"
@@ -1817,10 +1835,11 @@ class VideoDetailActivity : Activity() {
         val panel = seasonDrawerPanel ?: return
         val list = seasonDrawerList ?: return
         seasonDrawerItems = collectSeasonItems()
-        if (seasonDrawerItems.size <= 1) return
+        if (seasonDrawerItems.size <= 1 && !dualQueue) return
         val currentIndex = seasonDrawerItems.indexOfFirst { it.isCurrent }
-        seasonDrawerTitleText?.text = favoritePlayback?.folderName?.takeIf { it.isNotBlank() } ?: "合集"
-        val unit = if (favoritePlayback != null) "个" else "集"
+        bindDrawerTabs()
+        seasonDrawerTitleText?.text = queueLabel
+        val unit = if (activeParts != null) "P" else "集"
         seasonDrawerCountText?.text = if (currentIndex >= 0) {
             "${currentIndex + 1}/${seasonDrawerItems.size}"
         } else "共 ${seasonDrawerItems.size} $unit"
@@ -2457,7 +2476,8 @@ class VideoDetailActivity : Activity() {
     /** Share = copy 【标题】+ 链接 to the clipboard. */
     private fun shareVideo() {
         val item = currentDetail ?: return
-        val link = "https://www.bilibili.com/video/${item.bvid}"
+        val page = detailResponse?.second?.firstOrNull { it.cid == item.cid }?.number ?: 1
+        val link = "https://www.bilibili.com/video/${item.bvid}" + if (page > 1) "?p=$page" else ""
         val text = "【${item.title}】$link"
         val manager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         manager.setPrimaryClip(ClipData.newPlainText("B站视频", text))
@@ -2567,8 +2587,7 @@ class VideoDetailActivity : Activity() {
 
     private fun syncPlayModeViews() {
         val mode = currentPlayMode()
-        introPlayMode?.text = mode.label()
-        introPlayMode?.contentDescription = "合集播放模式：${mode.label()}"
+        introPlayMode?.update(mode)
         drawerPlayMode?.update(mode, Color.WHITE)
         drawerPlayModeButton?.contentDescription = "播放模式：${mode.label()}"
         localModeIcon?.update(mode, modeTint(mode))
@@ -2592,6 +2611,7 @@ class VideoDetailActivity : Activity() {
             return
         }
         localTaskId = targetId
+        failedLocalDecoder = null
         recoveryPolicy.reset()
         stallRetries = 0
         pendingResumePositionMs = 0L
@@ -2697,7 +2717,7 @@ class VideoDetailActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(10))
         }
-        val prefix = if (currentTask.type == DownloadManager.TYPE_AUDIO) "音频合集" else "视频合集"
+        val prefix = (if (currentTask.type == DownloadManager.TYPE_AUDIO) "音频" else "视频") + queueLabel
         header.addView(TextView(this).apply {
             text = "$prefix · ${currentTask.groupTitle.ifBlank { currentTask.title }}"
             textSize = 14f
@@ -2922,6 +2942,8 @@ class VideoDetailActivity : Activity() {
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun loadLocalPlayer() {
+        if (playbackStopped || isFinishing || isDestroyed) return
+        val generation = beginPlaybackChange()
         val task = DownloadManager.task(localTaskId) ?: run { finish(); return }
         if (!task.playable()) {
             showError("本地文件尚未完成或已缺失，请返回下载页检查")
@@ -2942,7 +2964,6 @@ class VideoDetailActivity : Activity() {
                 overlay.visibility = View.GONE
             }
         }
-        val generation = beginPlaybackChange()
         val mediaSources: List<MediaSource>
         try {
             segmentTimeline = PlaybackTimeline(emptyList())
@@ -2951,11 +2972,12 @@ class VideoDetailActivity : Activity() {
                 showError("本地文件缺失，请返回下载页检查")
                 return
             }
+            bindPlayerSource(mediaSources, generation)
         } catch (e: Exception) {
-            showError("本地播放初始化失败：${e.message ?: "未知错误"}\n\n点这里重试")
-            return
+            Log.e("YuiBiliPlayer", "本地播放器初始化失败", e)
+            releasePlayer()
+            showError("本地播放初始化失败，请检查下载文件\n\n点这里重试")
         }
-        bindPlayerSource(mediaSources, generation)
     }
 
     private fun localFormatBytes(bytes: Long): String {
@@ -3021,14 +3043,14 @@ class VideoDetailActivity : Activity() {
             cid = cid,
             title = if (part != null && cid != item.cid) part.title else item.title,
             duration = part?.duration?.takeIf { it > 0 } ?: item.duration,
-            season = if (favoritePlayback != null) null else seasonForEpisode(cachedSeason, item.season, item.bvid, aid, cid)
+            season = if (favoritePlayback != null) null else seasonForEpisode(cachedSeason, item.season?.takeUnless { it.isMultiPage }, item.bvid, aid, cid) ?: item.partSeason
         )
         currentBvid = item.bvid.ifBlank { currentBvid }
         currentAid = aid
         currentCid = cid
         currentDetail = selected
-        // 收藏夹播放态下屏蔽视频自身合集，列表只以收藏夹为准
-        cachedSeason = if (favoritePlayback != null) null else selected.season
+        cachedSeason = selected.season?.takeUnless { it.isMultiPage }
+        if (!dualQueue) useParts = selected.partSeason != null
         if (::playerTopTitle.isInitialized) {
             playerTopTitle.text = selected.title
             playerTopTitle.visibility = if (isFullscreen && selected.title.isNotBlank()) View.VISIBLE else View.GONE
@@ -3586,10 +3608,51 @@ class VideoDetailActivity : Activity() {
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
 
-    private fun renderSeasonSection(item: VideoItem) {
-        // 收藏夹播放态：把收藏夹包装成虚拟合集，完全复用合集渲染与底部弹窗
-        val favorite = favoritePlayback
-        val season = if (favorite != null) {
+    private fun bindDrawerTabs() {
+        val tabs = drawerTabs ?: return
+        tabs.removeAllViews()
+        tabs.visibility = if (dualQueue) View.VISIBLE else View.GONE
+        if (dualQueue) bindQueueTabs(tabs, true)
+    }
+
+    private fun bindQueueTabs(tabs: LinearLayout, drawer: Boolean, section: LinearLayout? = null) {
+        tabs.gravity = Gravity.CENTER_VERTICAL
+        val inset = if (drawer) dp(12) else 0
+        tabs.setPadding(inset, 0, inset, 0)
+        tabs.isBaselineAligned = false
+        listOf("分集", outerLabel).forEachIndexed { i, label ->
+            val parts = i == 0
+            tabs.addView(TextView(this).apply {
+                isSelected = parts == useParts
+                text = label
+                isSingleLine = true
+                includeFontPadding = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                minimumWidth = dp(48)
+                setPaddingRelative(0, 0, dp(10), 0)
+                textSize = 15f
+                typeface = if (isSelected) Ds.display(true) else Ds.body()
+                setTextColor(if (isSelected) COLOR_ROSE else if (drawer) Color.LTGRAY else COLOR_MUTED)
+                isFocusable = true
+                Ds.bindPressFeedback(this)
+                setOnClickListener {
+                    val item = currentDetail ?: return@setOnClickListener
+                    if (parts == useParts || !dualQueue) return@setOnClickListener
+                    useParts = parts
+                    if (section == null) pendingIntro = item else {
+                        section.removeAllViews()
+                        renderSeasonSection(item, section)
+                        MotionTokens.enter(section, reducedMotion, MotionTokens.smallMs)
+                    }
+                    refreshSeasonDrawerSelection()
+                }
+            }, LinearLayout.LayoutParams(-2, dp(48)))
+        }
+    }
+
+    private fun renderSeasonSection(item: VideoItem, existing: LinearLayout? = null) {
+        val favorite = favoritePlayback.takeIf { activeParts == null }
+        val season = activeParts ?: if (favorite != null) {
             UgcSeason(
                 id = favorite.folderId,
                 title = favorite.folderName,
@@ -3602,75 +3665,43 @@ class VideoDetailActivity : Activity() {
         }
         if (isFinishing || isDestroyed || season.episodes.isEmpty()) return
         val episodes = season.episodes
-        val currentIndex = episodes.playingIndex(item.bvid, item.aid, item.cid)
+        val currentIndex = episodes.queueIndex(item.bvid, item.aid, item.cid)
 
-        val section = LinearLayout(this).apply {
+        val section = existing ?: LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(14), 0, dp(4))
+            setPadding(0, dp(4), 0, dp(4))
         }
-        infoContent.addView(section, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(8)
-        })
-
-        // 顶部细分割线，视觉上把“简介与操作”与“合集/选集”自然区隔开
-        section.addView(View(this).apply { setBackgroundColor(COLOR_BORDER) },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(this)).apply {
-                bottomMargin = dp(12)
-            })
-
-        // ── 头部行：合集标题（左） + 集数进度 / 全部入口（右）──
+        if (existing == null) infoContent.addView(section, LinearLayout.LayoutParams(-1, -2))
+        section.addView(View(this).apply { setBackgroundColor(Ds.colors.lineSoft) },
+            LinearLayout.LayoutParams(-1, Ds.hairline(this)))
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            // 按基线对齐：标题 14sp、计数/全部 12sp、chip 带内边距，
-            // 用 CENTER_VERTICAL 会按盒子中心对齐导致基线错开，必须走基线对齐。
-            isBaselineAligned = true
-            setPadding(0, 0, 0, dp(10))
-            isClickable = true
-            Ds.bindPressFeedback(this, 0.98f)
-            setOnClickListener { showSeasonSheet(season, episodes, currentIndex) }
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
         }
+        if (dualQueue) bindQueueTabs(header, false, section)
         val titlePrefix = if (favorite != null) "收藏夹" else if (season.isMultiPage) "分集" else "合集"
         header.addView(TextView(this).apply {
-            text = "$titlePrefix · ${season.title}"
+            text = when {
+                dualQueue -> ""
+                season.isMultiPage -> "分集"
+                else -> "$titlePrefix · ${season.title}"
+            }
             textSize = 14f
             typeface = Ds.display(bold = true)
             setTextColor(COLOR_INK)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             includeFontPadding = false
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        introPlayMode = seasonModeChip(this, { onlinePlayMode }, ::setOnlinePlayMode)
-        header.addView(introPlayMode)
-        if (currentIndex >= 0) {
-            header.addView(TextView(this).apply {
-                text = "${currentIndex + 1}/${episodes.size}"
-                textSize = 12f
-                typeface = Ds.body(bold = true)
-                fontFeatureSettings = "tnum"
-                includeFontPadding = false
-                gravity = Gravity.CENTER_VERTICAL
-                setTextColor(COLOR_ROSE)
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(8)
-            })
-        }
-        header.addView(TextView(this).apply {
-            text = if (currentIndex >= 0) "· 全部 ›" else "共 ${episodes.size} 集 ›"
-            textSize = 12f
-            fontFeatureSettings = "tnum"
-            includeFontPadding = false
             gravity = Gravity.CENTER_VERTICAL
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(4), 0, 0, 0)
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        section.addView(header, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            if (!dualQueue) setOnClickListener { showSeasonSheet(season, episodes, currentIndex) }
+        }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        introPlayMode = header.addEpisodeActions(currentIndex, episodes.size, { onlinePlayMode }, ::setOnlinePlayMode) {
+            showSeasonSheet(season, episodes, currentIndex)
+        }
+        section.addView(header, LinearLayout.LayoutParams(-1, -2))
 
         // ── 横向分集卡片流（拦截外层 HorizontalPagerView 横滑，大合集采用视口按需虚拟化渲染，避免一次性创建上百视图卡顿）──
-        val cardW = dp(148)
+        val cardW = dp(if (LayoutMode.isWideScreen(this)) 174 else 148)
         val cardGap = dp(8)
         val stepPx = cardW + cardGap
         val totalStripW = (episodes.size * stepPx - cardGap).coerceAtLeast(cardW)
@@ -3745,7 +3776,7 @@ class VideoDetailActivity : Activity() {
                 borderPx = Ds.hairline(this@VideoDetailActivity)
             )
             // 保留 P 编号；收藏夹当前项在编号前加动态音柱图标
-            indexTv.text = "P${index + 1}"
+            indexTv.text = if (season.isMultiPage) "P${index + 1}" else "${index + 1}"
             indexTv.typeface = Ds.body(bold = true)
             indexTv.setTextColor(if (isCurrent) COLOR_ROSE else COLOR_MUTED)
             indexTv.setCompoundDrawablesWithIntrinsicBounds(
@@ -3990,7 +4021,11 @@ class VideoDetailActivity : Activity() {
                     holder.title.setTextColor(if (isCurrent) COLOR_ROSE else COLOR_INK)
 
                     val metaText = buildString {
-                        if (isCurrent) append("播放中")
+                        if (season.isMultiPage) append("P${position + 1}")
+                        if (isCurrent) {
+                            if (isNotEmpty()) append(" · ")
+                            append("播放中")
+                        }
                         if (episode.publishedAt > 0L) {
                             if (isNotEmpty()) append(" · ")
                             append(formatPublishedDate(episode.publishedAt))
@@ -4038,8 +4073,10 @@ class VideoDetailActivity : Activity() {
             if (currentIndex >= 0) {
                 list.post { list.setSelectionFromTop(currentIndex, (resources.displayMetrics.heightPixels - dp(120) - rowHeight) / 2) }
             }
-            panel.translationX = drawerW.toFloat()
-            panel.animate().translationX(0f).setDuration(220L).setInterpolator(DecelerateInterpolator()).start()
+            if (!reducedMotion) {
+                panel.translationX = drawerW.toFloat()
+                panel.animate().translationX(0f).setDuration(MotionTokens.panelMs).setInterpolator(MotionTokens.drawer).start()
+            }
         } else {
             overlay.addView(panel, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, sheetHeight, Gravity.BOTTOM))
@@ -4055,8 +4092,10 @@ class VideoDetailActivity : Activity() {
             if (currentIndex >= 0) {
                 list.post { list.setSelectionFromTop(currentIndex, (sheetHeight - dp(90) - rowHeight) / 2) }
             }
-            panel.translationY = sheetHeight.toFloat()
-            panel.animate().translationY(0f).setDuration(220L).setInterpolator(DecelerateInterpolator()).start()
+            if (!reducedMotion) {
+                panel.translationY = sheetHeight.toFloat()
+                panel.animate().translationY(0f).setDuration(MotionTokens.panelMs).setInterpolator(MotionTokens.drawer).start()
+            }
         }
     }
 
@@ -4254,6 +4293,11 @@ class VideoDetailActivity : Activity() {
         playerListener = null
         cancelLongPressBoost()
         danmakuController?.freezeClock()
+        if (isLocalMode) {
+            listener?.let { exoPlayer?.removeListener(it) }
+            releasePlayer()
+            return
+        }
         exoPlayer?.let { player ->
             listener?.let(player::removeListener)
             player.pause()
@@ -4350,8 +4394,8 @@ class VideoDetailActivity : Activity() {
                         playerSpinner.visibility = View.GONE
                         cancelLongPressBoost()
                         if (!isLocalMode && userWantsPlayback && activityResumed) {
-                            val episodes = favoritePlayback?.entries ?: cachedSeason?.episodes.orEmpty()
-                            val idx = episodes.playingIndex(currentBvid, currentAid, currentCid)
+                            val episodes = onlineQueue
+                            val idx = episodes.queueIndex(currentBvid, currentAid, currentCid)
                             nextEpisodeIndex(episodes.size, idx, onlinePlayMode, automatic = true)?.let { next ->
                                 if (next == idx) replay() else selectEpisode(episodes[next])
                                 return
@@ -4438,7 +4482,11 @@ class VideoDetailActivity : Activity() {
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 if (!canUsePlayback(generation) || player !== exoPlayer) return
                 val stream = playingStream
-                if (isLocalMode || stream == null) {
+                if (isLocalMode) {
+                    handler.post {
+                        if (canUsePlayback(generation) && player === exoPlayer) handleLocalError(error)
+                    }
+                } else if (stream == null) {
                     showError("本地文件播放失败：${error.message ?: error.errorCodeName}\n\n点这里重试")
                 } else {
                     recoverPlayback(stream, error, generation)
@@ -4453,6 +4501,45 @@ class VideoDetailActivity : Activity() {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun handleLocalError(error: PlaybackException) {
+        Log.e("YuiBiliPlayer", "本地播放失败 ${error.errorCodeName}", error)
+        val renderer = error as? ExoPlaybackException
+        val videoError = renderer?.type == ExoPlaybackException.TYPE_RENDERER &&
+            (MimeTypes.isVideo(renderer.rendererFormat?.sampleMimeType) || renderer.rendererName == "MediaCodecVideoRenderer")
+        val cause = error.cause
+        val decoderError = videoError && (error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+            cause is MediaCodecDecoderException || cause is MediaCodecRenderer.DecoderInitializationException)
+        if (decoderError && failedLocalDecoder == null) {
+            failedLocalDecoder = when (cause) {
+                is MediaCodecDecoderException -> cause.codecInfo?.name
+                is MediaCodecRenderer.DecoderInitializationException -> cause.codecInfo?.name
+                else -> null
+            }.orEmpty()
+            loadLocalPlayer()
+            return
+        }
+        rememberPlaybackPosition()
+        stopPlayerSource()
+        showError(if (videoError) "本机无法解码此视频，请尝试下载较低清晰度的版本\n\n点这里重试"
+            else "本地文件播放失败，请检查文件是否完整\n\n点这里重试")
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun localCodecSelector(failed: String?) = MediaCodecSelector { mime, secure, tunneled ->
+        val codecs = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneled)
+        if (!MimeTypes.isVideo(mime) || secure || tunneled) return@MediaCodecSelector codecs
+        val imgAvc = mime == MimeTypes.VIDEO_H264 && codecs.any {
+            it.name.equals("OMX.IMG.MSVDX.Decoder.AVC", ignoreCase = true)
+        }
+        when {
+            failed != null -> codecs.filterNot { it.name == failed }.sortedByDescending { it.softwareOnly }
+            imgAvc -> codecs.sortedByDescending { it.softwareOnly }
+            else -> codecs
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun createPlayer(): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder().apply {
             if (isLocalMode) {
@@ -4464,7 +4551,9 @@ class VideoDetailActivity : Activity() {
                 setBackBuffer(4_000, false)
             }
         }.build()
-        return ExoPlayer.Builder(this, DefaultRenderersFactory(this).setEnableDecoderFallback(true))
+        val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+        if (isLocalMode) renderers.setMediaCodecSelector(localCodecSelector(failedLocalDecoder))
+        return ExoPlayer.Builder(this, renderers)
             .setLoadControl(loadControl)
             .build().also { it.addAnalyticsListener(playbackDiagnostics) }
     }
@@ -4660,8 +4749,8 @@ class VideoDetailActivity : Activity() {
         val launch = OnlineAudioLaunch(
             entry = buildOnlineEntry(bvid, cid, fallbackDurationMs),
             startPositionMs = positionMs,
-            season = if (favoritePlayback != null) null else (currentDetail?.season ?: cachedSeason),
-            favorite = favoritePlayback
+            season = activeParts ?: cachedSeason,
+            favorite = favoritePlayback.takeIf { activeParts == null }
         )
         startActivity(OnlineAudioLauncher.intent(this, launch))
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
@@ -5272,8 +5361,12 @@ class VideoDetailActivity : Activity() {
         stallRetries = 0
         playRetryCount = 0
         retryScheduled = false
+        if (isLocalMode) {
+            failedLocalDecoder = null
+            loadLocalPlayer()
+            return
+        }
         userWantsPlayback = true
-        if (isLocalMode) { loadLocalPlayer(); return }
         if (currentBvid.isNotBlank() && currentCid > 0L) {
             loadPlayer(bypassCache = true)
         } else {
@@ -6309,7 +6402,7 @@ class VideoDetailActivity : Activity() {
             playbackStopped = true
             // 若播放器已真正就绪且无错误，保留 ExoPlayer 实例与已缓冲数据，仅解绑视频渲染表面；
             // 仍在 IDLE/未就绪、已有错误、或正在切换配置销毁时释放。
-            val keepPreparedPlayer = !isChangingConfigurations && !isFinishing && hasPreparedReadyPlayer
+            val keepPreparedPlayer = !isLocalMode && !isChangingConfigurations && !isFinishing && hasPreparedReadyPlayer
             if (keepPreparedPlayer) {
                 playbackRequest?.cancel()
                 playbackRequest = null
@@ -6330,6 +6423,7 @@ class VideoDetailActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         if (::commentScroll.isInitialized) outState.putBundle("comments", commentScroll.saveState())
         rememberPlaybackPosition()
+        outState.putBoolean("queue_parts", useParts)
         outState.putString("expanded_creator_bvid", expandedCreatorBvid)
         outState.putString(EXTRA_BVID, currentBvid)
         outState.putLong(EXTRA_AID, currentAid)
@@ -6338,6 +6432,7 @@ class VideoDetailActivity : Activity() {
         outState.putBoolean(STATE_HISTORY_PENDING, pendingResumePositionMs > 0L &&
             initialHistoryMedia?.samePart(HistoryMediaId(currentBvid, currentAid, currentCid)) == true)
         outState.putLong(EXTRA_LOCAL_TASK_ID, localTaskId)
+        if (isLocalMode) outState.putString("failed_local_decoder", failedLocalDecoder)
         outState.putInt(STATE_SEGMENT_INDEX, resumeSegmentIndex)
         outState.putInt(STATE_SPEED_INDEX, speedIndex)
         outState.putBoolean(STATE_PLAY_WHEN_READY, userWantsPlayback)

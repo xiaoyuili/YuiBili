@@ -257,25 +257,19 @@ internal class AudioPlaybackEngine(private val context: Context) {
         val favorite = launch.favorite
         if (favorite != null) {
             onlineSourceQueue = ArrayList(favorite.entries)
-            if (onlineSourceQueue.none { it.sameAs(launch.entry) }) {
+            if (onlineSourceQueue.none { it.samePlaybackPart(launch.entry) }) {
                 onlineSourceQueue.add(0, launch.entry)
             }
             onlineQueue = ArrayList(onlineSourceQueue)
         } else {
             onlineSourceQueue = ArrayList(launch.season?.episodes.orEmpty())
-            if (onlineSourceQueue.none { it.sameAs(launch.entry) }) {
+            if (onlineSourceQueue.none { it.samePlaybackPart(launch.entry) }) {
                 onlineSourceQueue.add(0, launch.entry)
             }
             onlineQueue = ArrayList(DownloadManager.sortEpisodes(onlineSourceQueue, sortOrder))
         }
         loadOnline(launch.entry, pendingStartMs)
     }
-
-    /** 收藏夹队列的 cid 可能为 0，优先按 bvid 比较。 */
-    private fun UgcEpisode.sameAs(other: UgcEpisode): Boolean =
-        if (bvid.isNotBlank() && other.bvid.isNotBlank()) bvid == other.bvid
-        else if (cid > 0L) cid == other.cid
-        else aid > 0L && aid == other.aid
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun prepareLocal(task: DownloadManager.Task, resumeIndex: Int? = null, startMs: Long = 0L) {
@@ -378,9 +372,9 @@ internal class AudioPlaybackEngine(private val context: Context) {
                     }
                     val resolved = target.copy(cid = cid, cover = target.cover.ifBlank { item?.cover.orEmpty() })
                     // 同步回队列，避免后续切集重复拉详情
-                    val idx = onlineQueue.indexOfFirst { it.bvid == resolved.bvid }
+                    val idx = onlineQueue.indexOf(target)
                     if (idx >= 0) onlineQueue[idx] = resolved
-                    val srcIdx = onlineSourceQueue.indexOfFirst { it.bvid == resolved.bvid }
+                    val srcIdx = onlineSourceQueue.indexOf(target)
                     if (srcIdx >= 0) onlineSourceQueue[srcIdx] = resolved
                     currentEpisode = resolved
                     fetchAudio(resolved)
@@ -488,7 +482,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
                 playMode == DownloadManager.LocalPlayMode.SEASON_SEQUENCE ->
                     if (idx >= 0 && idx < onlineQueue.lastIndex) onlineQueue[idx + 1] else null
                 playMode == DownloadManager.LocalPlayMode.SHUFFLE -> {
-                    val pool = onlineQueue.filter { currentEpisode?.let { cur -> !it.sameAs(cur) } != false }
+                    val pool = onlineQueue.filter { currentEpisode?.let { cur -> !it.samePlaybackPart(cur) } != false }
                     pool.randomOrNull() ?: currentEpisode
                 }
                 else -> if (idx >= 0) onlineQueue[(idx + 1) % onlineQueue.size]
@@ -554,13 +548,13 @@ internal class AudioPlaybackEngine(private val context: Context) {
     }
 
     fun selectOnline(episode: UgcEpisode) {
-        if (!isOnline || currentEpisode?.sameAs(episode) == true) return
+        if (!isOnline || currentEpisode?.samePlaybackPart(episode) == true) return
         currentEpisode = episode
         loadOnline(episode, 0L)
     }
 
     private fun onlineIndex(): Int =
-        onlineQueue.indexOfFirst { currentEpisode?.let { cur -> it.sameAs(cur) } == true }
+        onlineQueue.indexOfFirst { currentEpisode?.let { cur -> it.samePlaybackPart(cur) } == true }
 
     fun canSkipNext(): Boolean {
         if (isOnline) {

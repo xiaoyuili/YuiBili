@@ -41,7 +41,7 @@ import java.util.Locale
 
 /**
  * 「我的」页面：
- * - 未登录：极简扫码登录页（Logo + 二维码卡片 + 下载/刷新操作 + 外观切换）。
+ * - 未登录：手机独立登录页，平板左栏登录面板。
  * - 已登录：精致资料卡（头像/昵称/UID/等级徽章 + 关注/粉丝/硬币）+ 外观（夜间模式圆形转场开关）+ 常用功能列表。
  */
 class AccountPageView(context: Context) : LinearLayout(context) {
@@ -55,6 +55,23 @@ class AccountPageView(context: Context) : LinearLayout(context) {
     private val profilePage = LinearLayout(context)
 
     // ── 扫码登录控件 ──────────────────────────────────────────────
+    private val qrPanel = LinearLayout(context).apply { visibility = GONE }
+    private val loginAction = TextView(context)
+    private val loginBody = LinearLayout(context).apply { orientation = VERTICAL }
+    private val loginTabs = LinearLayout(context)
+    private lateinit var loginHost: View
+    private val sms by lazy { SmsLoginView(context) {
+        Toast.makeText(context, "登录成功", Toast.LENGTH_SHORT).show()
+        resetLoginPage()
+        refresh()
+    } }
+    internal var onLoginVisibilityChanged: ((Boolean) -> Unit)? = null
+    internal var loginTab = -1
+        private set(value) {
+            val changed = (field >= 0) != (value >= 0)
+            field = value
+            if (changed) onLoginVisibilityChanged?.invoke(value >= 0)
+        }
     private val qrImage = ImageView(context)
     private val qrStatus = TextView(context)
     private var qrKey = ""
@@ -74,6 +91,19 @@ class AccountPageView(context: Context) : LinearLayout(context) {
     private val cardFollowing = TextView(context)
     private val cardFollower = TextView(context)
     private val cardCoins = TextView(context)
+    private val scroll = ScrollView(context)
+    private val primary = FrameLayout(context)
+    private val side = FrameLayout(context)
+    private val menu = LinearLayout(context).apply { orientation = VERTICAL }
+    private enum class Section(val title: String) {
+        DISPLAY("外观与显示"), PLAYBACK("播放与控制"), ABOUT("关于软件"), SPONSOR("赞助开发")
+    }
+    private val phoneLayer = FrameLayout(context)
+    private val panels = mutableMapOf<Section, View>()
+    private var wide = false
+    private var savedScroll = 0
+    private var section: Section? = null
+    internal val currentSection get() = if (closingPanel) null else section?.name
 
     init {
         orientation = VERTICAL
@@ -84,34 +114,39 @@ class AccountPageView(context: Context) : LinearLayout(context) {
         buildLoginPage()
         buildProfilePage()
 
-        val scroll = ScrollView(context).apply {
+        scroll.apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
         }
-        val content = FrameLayout(context)
-        content.addView(
-            loginPage,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-        content.addView(
-            profilePage,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-        scroll.addView(
-            content,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-        addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        primary.addView(loginPage, FrameLayout.LayoutParams(-1, -2))
+        primary.addView(profilePage, FrameLayout.LayoutParams(-1, -2))
+        ScreenshotSettingsStore.init(context)
+        buildDashboard()
+        side.addView(menu, FrameLayout.LayoutParams(-1, -2))
+        val dashboard = object : LinearLayout(context) {
+            private var lastWidth = -1
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = MeasureSpec.getSize(widthMeasureSpec)
+                if (available != lastWidth) {
+                    lastWidth = available
+                    wide = LayoutMode.isTablet && available >= dp(700)
+                    orientation = if (wide) HORIZONTAL else VERTICAL
+                    val inset = maxOf(dp(if (wide) 24 else 16), (available - LayoutMode.centeredMaxWidthPx(context, 1080, available)) / 2)
+                    setPadding(inset, dp(if (wide) 24 else 16), inset, dp(if (LayoutMode.isTablet) 32 else 96))
+                    primary.layoutParams = if (wide) LayoutParams(0, -2, 0.95f) else LayoutParams(-1, -2)
+                    side.layoutParams = if (wide) LayoutParams(0, -2, 1.05f).apply { marginStart = dp(20) } else LayoutParams(-1, -2)
+                    primary.visibility = if (!LayoutMode.isTablet || wide || section == null) VISIBLE else GONE
+                    menu.setPadding(0, if (wide) 0 else dp(16), 0, 0)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+        dashboard.addView(primary)
+        dashboard.addView(side)
+        scroll.addView(dashboard, FrameLayout.LayoutParams(-1, -2))
+        phoneLayer.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        addView(phoneLayer, LayoutParams(-1, -1))
     }
 
     private fun buildLayoutAdaptRow(): LinearLayout {
@@ -177,13 +212,16 @@ class AccountPageView(context: Context) : LinearLayout(context) {
     }
 
     /** 构造包含「夜间模式」与「外观适配」的统一外观卡片（登录态与游客态均可用）。 */
-    private fun buildAppearanceCard(): LinearLayout {
+    private fun buildSectionContent(group: Section): View {
+        if (group == Section.ABOUT || group == Section.SPONSOR) {
+            return profileInfoContent(context as Activity, group == Section.SPONSOR)
+        }
         val appearanceCard = LinearLayout(context).apply {
             orientation = VERTICAL
             background = Ds.card(context, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
             setPadding(0, dp(2), 0, dp(2))
         }
-        if (!LayoutMode.isTablet) {
+        if (group == Section.DISPLAY && !LayoutMode.isTablet) {
             val darkSwitch = PillSwitch(context, Theme.isDark)
             val darkRow = LinearLayout(context).apply {
                 orientation = HORIZONTAL
@@ -211,9 +249,9 @@ class AccountPageView(context: Context) : LinearLayout(context) {
                     rightMargin = dp(Ds.Space.lg)
                 })
         }
-        appearanceCard.addView(buildLayoutAdaptRow(), LayoutParams(LayoutParams.MATCH_PARENT, dp(56)))
+        if (group == Section.DISPLAY) appearanceCard.addView(buildLayoutAdaptRow(), LayoutParams(-1, dp(56)))
         fun addChoice(title: String, icon: Int, labels: List<String>, current: () -> Int, select: (Int) -> Unit) {
-            appearanceCard.addView(View(context).apply { setBackgroundColor(Ds.colors.lineSoft) },
+            if (appearanceCard.childCount > 0) appearanceCard.addView(View(context).apply { setBackgroundColor(Ds.colors.lineSoft) },
                 LayoutParams(LayoutParams.MATCH_PARENT, Ds.hairline(context)).apply {
                     leftMargin = dp(Ds.Space.lg + 34 + Ds.Space.md)
                     rightMargin = dp(Ds.Space.lg)
@@ -266,13 +304,19 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             bindRowPress(row)
             appearanceCard.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
-        val directions = LayoutMode.ScreenDirection.entries
-        addChoice("屏幕方向", MenuIconView.DIRECTION, directions.map { it.label }, { directions.indexOf(LayoutMode.screenDirection(context)) }) { i ->
-            (context as? Activity)?.let { LayoutMode.setScreenDirection(it, directions[i]) }
-        }
-        val qualities = PreferredVideoQuality.choices
-        addChoice("默认画质", MenuIconView.QUALITY, qualities.map(PreferredVideoQuality::label), { qualities.indexOf(PreferredVideoQuality.setting(context)) }) { i ->
-            PreferredVideoQuality.set(context, qualities[i])
+        if (group == Section.DISPLAY) {
+            val directions = LayoutMode.ScreenDirection.entries
+            addChoice("屏幕方向", MenuIconView.DIRECTION, directions.map { it.label }, { directions.indexOf(LayoutMode.screenDirection(context)) }) { i ->
+                (context as? Activity)?.let { LayoutMode.setScreenDirection(it, directions[i]) }
+            }
+        } else {
+            val qualities = PreferredVideoQuality.choices
+            addChoice("默认画质", MenuIconView.QUALITY, qualities.map(PreferredVideoQuality::label), { qualities.indexOf(PreferredVideoQuality.setting(context)) }) { i ->
+                PreferredVideoQuality.set(context, qualities[i])
+            }
+            addChoice("视频截图", MenuIconView.SCREENSHOT, listOf("隐藏弹幕", "保留弹幕"), { if (ScreenshotSettingsStore.keepDanmaku()) 1 else 0 }) {
+                ScreenshotSettingsStore.setKeepDanmaku(context, it == 1)
+            }
         }
         return appearanceCard
     }
@@ -325,32 +369,58 @@ class AccountPageView(context: Context) : LinearLayout(context) {
 
     private fun buildLoginPage() {
         loginPage.orientation = VERTICAL
-        loginPage.setPadding(dp(Ds.Space.lg), dp(Ds.Space.xl), dp(Ds.Space.lg), dp(96))
 
-        val heroCard = LinearLayout(context).apply {
+        val c = Ds.colors
+        val guest = FrameLayout(context).apply {
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                intArrayOf(c.surface, c.accentSoft)
+            ).apply {
+                cornerRadius = dp(Ds.Radius.card).toFloat()
+                setStroke(Ds.hairline(context), c.lineSoft)
+            }
+            Ds.clipRounded(this, Ds.Radius.card)
+            addView(Ds.brandMark(context, Color.TRANSPARENT, c.accentSoft).apply {
+                rotation = -14f
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, FrameLayout.LayoutParams(dp(164), dp(164), Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                marginEnd = dp(12)
+                topMargin = -dp(38)
+                bottomMargin = -dp(38)
+            })
+        }
+        loginAction.apply {
+            text = "去登录"
+            typeface = Ds.body(true)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(c.onAccent)
+            background = Ds.pill(context, c.accent)
+            setPadding(dp(20), dp(9), dp(20), dp(9))
+        }
+        val entry = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(96)
+            setPadding(dp(22), dp(16), dp(18), dp(16))
+            isFocusable = true
+            addView(TextView(context).apply {
+                text = "未登录"
+                textSize = 19f
+                typeface = Ds.display(true)
+                setTextColor(COLOR_INK)
+            }, LayoutParams(0, -2, 1f))
+            addView(loginAction, LayoutParams(-2, -2))
+            Ds.bindPressFeedback(this, 0.98f)
+            setOnClickListener { openLogin(0) }
+        }
+        guest.addView(entry, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
+        loginPage.addView(guest, LayoutParams(-1, -2))
+        val heroCard = qrPanel.apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = Ds.card(context, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
             setPadding(dp(Ds.Space.xl), dp(Ds.Space.xl), dp(Ds.Space.xl), dp(Ds.Space.xl))
         }
-        heroCard.addView(ImageView(context).apply {
-            setImageResource(R.drawable.ic_logo_round)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "YuiBili"
-            Ds.clipRounded(this, Ds.Radius.card)
-        }, LayoutParams(dp(56), dp(56)))
-
-        heroCard.addView(TextView(context).apply {
-            text = "YuiBili"
-            textSize = 22f
-            typeface = Ds.display(bold = true)
-            letterSpacing = -0.02f
-            gravity = Gravity.CENTER
-            setTextColor(COLOR_INK)
-            includeFontPadding = false
-        }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(Ds.Space.md)
-        })
 
         heroCard.addView(TextView(context).apply {
             text = "哔哩哔哩 App 扫码登录"
@@ -429,46 +499,108 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             topMargin = dp(Ds.Space.lg)
         })
 
-        val isTabletWide = LayoutMode.isWideScreen(context)
-        val guestMenu = buildMenuCard(includeFavorites = false)
-        val guestAppearance = buildAppearanceCard()
-        if (isTabletWide) {
-            // 平板宽屏游客态：直接占满右侧工作台（绝不用固定 960dp 硬写宽度，防止超出父容器左裁切）
-            loginPage.setPadding(dp(24), dp(22), dp(24), dp(32))
-            val split = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.TOP
-            }
-            val rightCol = LinearLayout(context).apply { orientation = VERTICAL }
-            rightCol.addView(sectionLabel("外观"), sectionParams(0))
-            rightCol.addView(guestAppearance, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
-            rightCol.addView(sectionLabel("更多"), sectionParams(Ds.Space.lg))
-            rightCol.addView(guestMenu, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
-            split.addView(heroCard, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.05f))
-            split.addView(rightCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = dp(20)
-            })
-            loginPage.addView(split, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        } else {
-            loginPage.addView(heroCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            loginPage.addView(sectionLabel("外观"), sectionParams(Ds.Space.lg))
-            loginPage.addView(guestAppearance, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
-            loginPage.addView(sectionLabel("更多"), sectionParams(Ds.Space.lg))
-            loginPage.addView(guestMenu, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
+        loginPage.addView(shortcuts(false), sectionParams(Ds.Space.md))
+    }
+
+    private fun prepareLogin() {
+        val header = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            if (!LayoutMode.isTablet) addView(Ds.backIcon(context) { closeLogin() }.apply {
+                contentDescription = "返回我的"
+            }, LayoutParams(dp(48), dp(48)))
+            addView(Ds.brandMark(context), LayoutParams(dp(34), dp(34)))
+            addView(TextView(context).apply {
+                text = "登录 YuiBili"
+                textSize = 20f
+                typeface = Ds.display(true)
+                setTextColor(COLOR_INK)
+            }, LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+            if (LayoutMode.isTablet) addView(FrameLayout(context).apply {
+                contentDescription = "关闭登录"
+                addView(Ds.closeIcon(context), FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+                Ds.bindPressFeedback(this)
+                setOnClickListener { closeLogin() }
+            }, LayoutParams(dp(48), dp(48)))
         }
+        loginBody.addView(header, LayoutParams(-1, -2))
+        loginTabs.background = Ds.card(context, Ds.colors.surfaceRaised, null, Ds.Radius.card)
+        loginTabs.setPadding(dp(4), dp(4), dp(4), dp(4))
+        listOf("扫码登录", "验证码登录").forEachIndexed { index, label ->
+            loginTabs.addView(TextView(context).apply {
+                text = label
+                textSize = 15f
+                gravity = Gravity.CENTER
+                typeface = Ds.body(true)
+                isFocusable = true
+                Ds.bindPressFeedback(this)
+                setOnClickListener { selectLogin(index) }
+            }, LayoutParams(0, dp(44), 1f))
+        }
+        loginBody.addView(loginTabs, sectionParams(16))
+        loginBody.addView(qrPanel, sectionParams(12))
+        loginBody.addView(sms, sectionParams(12))
+        loginHost = if (LayoutMode.isTablet) {
+            primary.addView(loginBody, FrameLayout.LayoutParams(-1, -2))
+            loginBody
+        } else ScrollView(context).apply {
+            setBackgroundColor(COLOR_BACKGROUND)
+            loginBody.setPadding(dp(16), dp(16), dp(16), dp(24))
+            addView(loginBody, FrameLayout.LayoutParams(-1, -2))
+            phoneLayer.addView(this, FrameLayout.LayoutParams(-1, -1))
+        }
+    }
+
+    internal fun openLogin(tab: Int) {
+        if (tab !in 0..1 || loginTab >= 0 || closingPanel || BiliSessionStore.isLoggedIn()) return
+        if (!::loginHost.isInitialized) prepareLogin()
+        loginHost.visibility = VISIBLE
+        if (LayoutMode.isTablet) {
+            loginPage.visibility = GONE
+            if (isAttachedToWindow) MotionTokens.enter(loginHost, MotionTokens.isReduced(context))
+        } else {
+            loginHost.scrollTo(0, 0)
+            scroll.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            slidePhonePanel(loginHost, true)
+        }
+        selectLogin(tab)
+    }
+
+    private fun selectLogin(index: Int) {
+        if (index == loginTab || closingPanel) return
+        val switching = loginTab >= 0
+        if (loginTab == 1) sms.pauseForm(false)
+        loginTab = index
+        qrRequestGeneration++
+        stopQrPolling()
+        for (i in 0..1) (loginTabs.getChildAt(i) as TextView).apply {
+            isSelected = i == index
+            background = if (isSelected) Ds.card(context, COLOR_CARD, null, Ds.Radius.control) else null
+            setTextColor(if (isSelected) COLOR_ROSE else COLOR_MUTED)
+        }
+        qrPanel.visibility = if (index == 0) VISIBLE else GONE
+        sms.visibility = if (index == 1) VISIBLE else GONE
+        if (index == 0) startQrLogin() else sms.resumeForm()
+        if (switching) MotionTokens.enter(if (index == 0) qrPanel else sms, MotionTokens.isReduced(context), MotionTokens.smallMs)
+    }
+
+    private fun closeLogin() {
+        if (loginTab < 0) return
+        loginTab = -1
+        sms.pauseForm(true)
+        qrRequestGeneration++
+        stopQrPolling()
+        qrKey = ""
+        qrContent = ""
+        qrBitmap = null
+        qrImage.setImageDrawable(null)
+        if (LayoutMode.isTablet) {
+            loginHost.visibility = GONE
+            if (!BiliSessionStore.isLoggedIn()) loginPage.visibility = VISIBLE
+        } else slidePhonePanel(loginHost, false)
     }
 
     private fun buildProfilePage() {
         profilePage.orientation = VERTICAL
-        profilePage.setPadding(dp(Ds.Space.lg), dp(Ds.Space.lg), dp(Ds.Space.lg), dp(96))
 
         // ── 个人信息卡片 ──────────────────────────────────────────
         val card = LinearLayout(context).apply {
@@ -556,7 +688,12 @@ class AccountPageView(context: Context) : LinearLayout(context) {
         headRow.addView(logoutBtn, LayoutParams(dp(38), dp(38)))
         card.addView(headRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // 统计数据条
+        addStats(card)
+        profilePage.addView(card, LayoutParams(-1, -2))
+        profilePage.addView(shortcuts(true), sectionParams(Ds.Space.md))
+    }
+
+    private fun addStats(card: LinearLayout) {
         card.addView(
             View(context).apply { setBackgroundColor(Ds.colors.lineSoft) },
             LayoutParams(LayoutParams.MATCH_PARENT, Ds.hairline(context)).apply {
@@ -585,52 +722,45 @@ class AccountPageView(context: Context) : LinearLayout(context) {
         )
         statRow.addView(buildStat("硬币", cardCoins), LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         card.addView(statRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        profilePage.addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
-        // ── 外观卡片（夜间模式 + 外观适配下拉切换） & 内容与工具卡片 ──
-        val appearanceCard = buildAppearanceCard()
-        val menuCard = buildMenuCard(includeFavorites = true)
-
-        if (LayoutMode.isWideScreen(context)) {
-            // 平板宽屏双栏仪表盘：直接 MATCH_PARENT 占满右侧主舞台，彻底修复左侧头像/图标被裁切的问题
-            profilePage.removeAllViews()
-            profilePage.setPadding(dp(24), dp(22), dp(24), dp(32))
-            val split = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.TOP
-            }
-            val leftCol = LinearLayout(context).apply { orientation = VERTICAL }
-            leftCol.addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            leftCol.addView(sectionLabel("外观"), sectionParams(Ds.Space.lg))
-            leftCol.addView(appearanceCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
-
-            val rightCol = LinearLayout(context).apply { orientation = VERTICAL }
-            rightCol.addView(sectionLabel("内容与工具"), sectionParams(0))
-            rightCol.addView(menuCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
-
-            split.addView(leftCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.05f))
-            split.addView(rightCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = dp(20)
-            })
-            profilePage.addView(split, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        } else {
-            profilePage.addView(sectionLabel("外观"), sectionParams())
-            profilePage.addView(appearanceCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
-
-            profilePage.addView(sectionLabel("内容与工具"), sectionParams())
-            profilePage.addView(menuCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(Ds.Space.sm)
-            })
-        }
     }
 
-    private fun buildMenuCard(includeFavorites: Boolean): LinearLayout {
+    private fun shortcuts(loggedIn: Boolean) = LinearLayout(context).apply {
+        background = Ds.card(context)
+        gravity = Gravity.CENTER_VERTICAL
+        fun shortcut(kind: Int, label: String, action: () -> Unit) {
+            if (childCount > 0) addView(View(context).apply { setBackgroundColor(Ds.colors.lineSoft) },
+                LayoutParams(Ds.hairline(context), dp(28)))
+            val tile = LinearLayout(context).apply {
+                orientation = VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(0, dp(14), 0, dp(14))
+                isFocusable = true
+                setOnClickListener { action() }
+                Ds.bindPressFeedback(this)
+                addView(iconChip(kind), LayoutParams(dp(36), dp(36)))
+                addView(TextView(context).apply {
+                    text = label
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    typeface = Ds.body(true)
+                    setTextColor(COLOR_INK)
+                }, LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            }
+            addView(tile, LayoutParams(0, -2, 1f))
+        }
+        shortcut(MenuIconView.HISTORY, "历史记录") { openSubPage(ProfileSubActivity.MODE_HISTORY) }
+        if (loggedIn) shortcut(MenuIconView.FAVORITE, "我的收藏") { openSubPage(ProfileSubActivity.MODE_FAVORITES) }
+        shortcut(MenuIconView.DOWNLOADS, "下载管理") { DownloadManagerActivity.open(context) }
+    }
+
+    private fun buildDashboard() {
+        menu.addView(sectionLabel("偏好设置"), sectionParams(0))
+        menu.addView(buildMenuCard(true), sectionParams(Ds.Space.sm))
+        menu.addView(sectionLabel("关于与支持"), sectionParams())
+        menu.addView(buildMenuCard(false), sectionParams(Ds.Space.sm))
+    }
+
+    private fun buildMenuCard(preferences: Boolean): LinearLayout {
         val menuCard = LinearLayout(context).apply {
             orientation = VERTICAL
             background = Ds.card(context, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
@@ -645,55 +775,169 @@ class AccountPageView(context: Context) : LinearLayout(context) {
                 }
             )
         }
-        fun menuRow(iconKind: Int, label: String, onClick: () -> Unit) {
+        fun menuRow(iconKind: Int, target: Section) {
+            if (menuCard.childCount > 0) addMenuDivider()
             val row = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(Ds.Space.lg), 0, dp(Ds.Space.lg), 0)
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { onClick() }
+                setOnClickListener {
+                    when {
+                        !LayoutMode.isTablet && target == Section.ABOUT -> openSubPage(ProfileSubActivity.MODE_ABOUT)
+                        !LayoutMode.isTablet && target == Section.SPONSOR -> openSubPage(ProfileSubActivity.MODE_SPONSOR)
+                        else -> openSection(target)
+                    }
+                }
                 addView(
                     iconChip(iconKind),
                     LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(Ds.Space.md) }
                 )
+                minimumHeight = dp(54)
                 addView(TextView(context).apply {
-                    text = label
+                    text = target.title
                     textSize = 15f
                     typeface = Ds.body(true)
                     setTextColor(COLOR_INK)
-                }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                    setPadding(0, dp(10), dp(8), dp(10))
+                }, LayoutParams(0, -2, 1f))
                 addView(
                     Ds.chevronRightIcon(context, Ds.colors.subtle, 1.7f),
                     LayoutParams(dp(14), dp(14))
                 )
             }
             bindRowPress(row)
-            menuCard.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, dp(56)))
+            menuCard.addView(row, LayoutParams(-1, -2))
         }
-
-        menuRow(MenuIconView.HISTORY, "历史记录") {
-            openSubPage(ProfileSubActivity.MODE_HISTORY)
-        }
-        if (includeFavorites) {
-            addMenuDivider()
-            menuRow(MenuIconView.FAVORITE, "我的收藏") {
-                openSubPage(ProfileSubActivity.MODE_FAVORITES)
-            }
-        }
-        addMenuDivider()
-        menuRow(MenuIconView.DOWNLOADS, "下载管理") {
-            DownloadManagerActivity.open(context)
-        }
-        addMenuDivider()
-        menuRow(MenuIconView.SPONSOR, "赞助开发") {
-            openSubPage(ProfileSubActivity.MODE_SPONSOR)
-        }
-        addMenuDivider()
-        menuRow(MenuIconView.ABOUT, "关于软件") {
-            openSubPage(ProfileSubActivity.MODE_ABOUT)
+        if (preferences) {
+            menuRow(MenuIconView.DIRECTION, Section.DISPLAY)
+            menuRow(MenuIconView.QUALITY, Section.PLAYBACK)
+        } else {
+            menuRow(MenuIconView.ABOUT, Section.ABOUT)
+            menuRow(MenuIconView.SPONSOR, Section.SPONSOR)
         }
         return menuCard
+    }
+
+    internal fun restoreSection(name: String?) {
+        Section.entries.firstOrNull { it.name == name }?.let { openSection(it) }
+    }
+
+    private fun openSection(target: Section) {
+        if (section != null) return
+        savedScroll = scroll.scrollY
+        section = target
+        val panel = panels.getOrPut(target) {
+            LinearLayout(context).apply {
+                orientation = VERTICAL
+                val bar = LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (!LayoutMode.isTablet) {
+                        addView(Ds.backIcon(context) { handleBack() }.apply { contentDescription = "返回我的" }, LayoutParams(dp(48), dp(48)))
+                    }
+                    addView(TextView(context).apply {
+                        text = target.title
+                        typeface = Ds.display(true)
+                        textSize = 18f
+                        setTextColor(COLOR_INK)
+                        if (LayoutMode.isTablet) setPadding(dp(4), 0, 0, 0)
+                    }, LayoutParams(0, -2, 1f))
+                    if (LayoutMode.isTablet) {
+                        addView(FrameLayout(context).apply {
+                            contentDescription = "关闭${target.title}"
+                            isFocusable = true
+                            setOnClickListener { handleBack() }
+                            Ds.bindPressFeedback(this, 0.9f)
+                            addView(Ds.closeIcon(context, Ds.colors.muted, 1.55f),
+                                FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+                        }, LayoutParams(dp(48), dp(48)))
+                    }
+                }
+                addView(bar, LayoutParams(-1, -2))
+                addView(buildSectionContent(target), sectionParams(Ds.Space.sm))
+                if (target == Section.PLAYBACK) {
+                    addView(PlaybackSpeedCard(context), sectionParams(Ds.Space.md))
+                }
+            }.let { content ->
+                if (LayoutMode.isTablet) {
+                    side.addView(content, FrameLayout.LayoutParams(-1, -2))
+                    content
+                } else {
+                    ScrollView(context).apply {
+                        setBackgroundColor(COLOR_BACKGROUND)
+                        isVerticalScrollBarEnabled = false
+                        content.setPadding(dp(16), dp(16), dp(16), dp(96))
+                        addView(content, FrameLayout.LayoutParams(-1, -2))
+                        phoneLayer.addView(this, FrameLayout.LayoutParams(-1, -1))
+                    }
+                }
+            }
+        }
+        panel.visibility = VISIBLE
+        if (!LayoutMode.isTablet) {
+            panel.scrollTo(0, 0)
+            scroll.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            slidePhonePanel(panel, opening = true)
+            return
+        }
+        menu.visibility = GONE
+        if (!wide) primary.visibility = GONE
+        scroll.scrollTo(0, 0)
+        if (isAttachedToWindow) MotionTokens.enter(panel, MotionTokens.isReduced(context))
+    }
+
+    private var closingPanel = false
+
+    private fun slidePhonePanel(panel: View, opening: Boolean) {
+        panel.animate().cancel()
+        scroll.animate().cancel()
+        val distance = phoneLayer.width.toFloat()
+        val animate = isAttachedToWindow && distance > 0f && !MotionTokens.isReduced(context)
+        if (opening) panel.translationX = distance
+        closingPanel = !opening
+        fun finish() {
+            if (opening) {
+                scroll.visibility = INVISIBLE
+            } else {
+                panel.visibility = GONE
+                scroll.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                closingPanel = false
+                section = null
+            }
+        }
+        if (!opening) scroll.visibility = VISIBLE
+        val offset = if (opening) -distance * 0.22f else 0f
+        val end = if (opening) 0f else distance
+        if (!animate) {
+            panel.translationX = end
+            scroll.translationX = offset
+            finish()
+            return
+        }
+        scroll.animate().translationX(offset).setDuration(MotionTokens.panelMs).setInterpolator(MotionTokens.drawer).start()
+        panel.animate().translationX(end).setDuration(MotionTokens.panelMs).setInterpolator(MotionTokens.drawer)
+            .withEndAction { finish() }.start()
+    }
+
+    internal fun handleBack(): Boolean {
+        if (closingPanel) return true
+        if (loginTab >= 0 && (section == null || !wide)) {
+            closeLogin()
+            return true
+        }
+        val current = section ?: return false
+        appearancePopup?.dismiss()
+        if (!LayoutMode.isTablet) {
+            slidePhonePanel(panels.getValue(current), opening = false)
+            return true
+        }
+        panels[current]?.visibility = GONE
+        section = null
+        primary.visibility = VISIBLE
+        menu.visibility = VISIBLE
+        scroll.post { if (section == null) scroll.scrollTo(0, savedScroll) }
+        return true
     }
 
     private fun openSubPage(mode: String) {
@@ -797,6 +1041,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             playEntrance()
         } else {
             appearancePopup?.dismiss()
+            if (loginTab == 1) sms.pauseForm(false)
             qrRequestGeneration++
             stopQrPolling()
             profileGeneration++
@@ -811,6 +1056,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
         appearanceUpdates.forEach { it() }
         BiliSessionStore.init(context)
         if (BiliSessionStore.isLoggedIn()) {
+            closeLogin()
             stopQrPolling()
             if (loginPage.visibility == View.VISIBLE) appearancePopup?.dismiss()
             loginPage.visibility = View.GONE
@@ -821,16 +1067,19 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             lastBoundProfile = null
             lastProfileFace = ""
             if (profilePage.visibility == View.VISIBLE) appearancePopup?.dismiss()
-            loginPage.visibility = View.VISIBLE
+            loginPage.visibility = if (LayoutMode.isTablet && loginTab >= 0) GONE else VISIBLE
             profilePage.visibility = View.GONE
-            if (qrKey.isBlank()) startQrLogin() else startPolling()
+            if (loginTab == 1) sms.resumeForm()
+            if (loginTab == 0) {
+                if (qrKey.isBlank()) startQrLogin() else startPolling()
+            }
         }
     }
 
     // ── 二维码登录 ────────────────────────────────────────────────
 
     private fun startQrLogin() {
-        if (!active) return
+        if (!active || loginTab != 0) return
         val gen = ++qrRequestGeneration
         stopQrPolling()
         qrImage.setImageDrawable(null)
@@ -956,7 +1205,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
     }
 
     private fun startPolling() {
-        if (!active || qrPolling || qrKey.isBlank()) return
+        if (!active || loginTab != 0 || qrPolling || qrKey.isBlank()) return
         qrPolling = true
         pollRunnable.run()
     }
@@ -1029,6 +1278,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
 
     fun syncCachedProfile(info: BiliLoginApi.UserInfo) {
         if (!BiliSessionStore.isLoggedIn()) return
+        closeLogin()
         if (loginPage.visibility == View.VISIBLE) appearancePopup?.dismiss()
         appearanceUpdates.forEach { it() }
         loginPage.visibility = View.GONE
@@ -1273,6 +1523,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
     }
 
     private fun resetLoginPage() {
+        closeLogin()
         qrRequestGeneration++
         profileGeneration++
         profileInFlight = false
@@ -1324,6 +1575,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             const val MOON = 6
             const val DIRECTION = 7
             const val QUALITY = 8
+            const val SCREENSHOT = 9
         }
 
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1337,6 +1589,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             style = Paint.Style.FILL
         }
         private val density: Float = resources.displayMetrics.density
+        private val path = Path()
         private fun dpf(v: Float) = v * density
 
         override fun onDraw(canvas: Canvas) {
@@ -1344,6 +1597,11 @@ class AccountPageView(context: Context) : LinearLayout(context) {
             val cy = height / 2f
             paint.strokeWidth = dpf(1.75f)
             when (kind) {
+                SCREENSHOT -> {
+                    canvas.drawRoundRect(cx - dpf(8f), cy - dpf(5.5f), cx + dpf(8f), cy + dpf(6f), dpf(2f), dpf(2f), paint)
+                    canvas.drawCircle(cx, cy, dpf(3f), paint)
+                    canvas.drawLine(cx - dpf(3f), cy - dpf(8f), cx + dpf(3f), cy - dpf(8f), paint)
+                }
                 HISTORY -> {
                     val r = dpf(7.5f)
                     canvas.drawCircle(cx, cy, r, paint)
@@ -1353,7 +1611,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
                 FAVORITE -> {
                     val outer = dpf(7.8f)
                     val inner = outer * 0.43f
-                    val path = Path()
+                    path.rewind()
                     for (i in 0 until 5) {
                         val aOut = Math.toRadians((-90 + i * 72).toDouble())
                         val aIn = Math.toRadians((-90 + i * 72 + 36).toDouble())
@@ -1368,7 +1626,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
                     canvas.drawPath(path, paint)
                 }
                 SPONSOR -> {
-                    val path = Path()
+                    path.rewind()
                     val top = cy - dpf(3f)
                     path.moveTo(cx, cy + dpf(6.2f))
                     path.cubicTo(
@@ -1413,7 +1671,7 @@ class AccountPageView(context: Context) : LinearLayout(context) {
                     canvas.drawText("HD", cx, cy - (fill.ascent() + fill.descent()) / 2f, fill)
                 }
                 MOON -> {
-                    val path = Path()
+                    path.rewind()
                     val r = dpf(7.2f)
                     path.addArc(cx - r, cy - r, cx + r, cy + r, 40f, 240f)
                     path.quadTo(cx - dpf(1.5f), cy - dpf(0.5f), cx + r * 0.77f, cy + r * 0.64f)

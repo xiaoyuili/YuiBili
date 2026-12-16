@@ -24,6 +24,21 @@ class PlayerFeedbackTest {
         assertEquals(-1, episodes.playingIndex("one", 1, 999))
         assertEquals(0, listOf(episodes.first().copy(cid = 0)).playingIndex("one", 1, 101))
     }
+    @Test fun audioSeparatesPartsAndSupportsFavoritesWithoutCid() {
+        assertFalse(episodes[0].samePlaybackPart(episodes[1]))
+        assertTrue(episodes[0].copy(cid = 0).samePlaybackPart(episodes[1]))
+        assertFalse(episodes[0].copy(cid = 0).samePlaybackPart(episodes[2]))
+    }
+
+    @Test fun collectionLocatesParentFromLaterPartOnlyWhenUnambiguous() {
+        val collection = listOf(episodes[0], episodes[2])
+        assertEquals(0, collection.queueIndex("one", 1, 102))
+        assertEquals(1, episodes.queueIndex("one", 1, 102))
+        assertEquals(-1, episodes.queueIndex("one", 1, 999))
+        val parent = UgcSeason(3, "合集", "", collection)
+        assertSame(parent, seasonForEpisode(parent, null, "one", 1, 102))
+    }
+
     @Test fun nextAndRepeatAreDifferentCommandsIncludingAtTheEnd() {
         assertEquals(1, nextEpisodeIndex(3, 0, SEASON_SEQUENCE, automatic = true))
         assertNull(nextEpisodeIndex(3, 2, SEASON_SEQUENCE, automatic = true))

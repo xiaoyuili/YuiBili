@@ -44,11 +44,13 @@ internal fun cancelTapDetector(detector: GestureDetector, event: MotionEvent) {
 
 internal fun showPlayerSpeedMenu(anchor: View, host: View, speeds: FloatArray, selected: Int, onDismiss: () -> Unit, onPick: (Int) -> Unit): PopupWindow? {
     val ctx = anchor.context
+    val vertical = !LayoutMode.isTablet
     val row = LinearLayout(ctx).apply {
-        orientation = LinearLayout.HORIZONTAL
+        orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         setPadding(dp(6), dp(4), dp(6), dp(4))
     }
-    val scroll = HorizontalScrollView(ctx).apply {
+    val scroll = (if (vertical) android.widget.ScrollView(ctx) else HorizontalScrollView(ctx)).apply {
+        isVerticalScrollBarEnabled = false
         isHorizontalScrollBarEnabled = false
         background = Ds.plate(0xE6181A20.toInt(), 0x26FFFFFF, Ds.hairline(ctx), ctx.dp(12).toFloat())
         addView(row)
@@ -62,7 +64,8 @@ internal fun showPlayerSpeedMenu(anchor: View, host: View, speeds: FloatArray, s
     speeds.forEachIndexed { i, speed ->
         val choice = TextView(ctx).apply {
             text = "${speed}×"
-            textSize = 13f
+            setSingleLine()
+            textSize = if (vertical) 14f else 13f
             typeface = Ds.body(true)
             includeFontPadding = false
             gravity = Gravity.CENTER
@@ -76,8 +79,11 @@ internal fun showPlayerSpeedMenu(anchor: View, host: View, speeds: FloatArray, s
             Ds.bindPressFeedback(this, 0.96f)
         }
         row.addView(choice, LinearLayout.LayoutParams(
-            maxOf(ctx.dp(48), (choice.paint.measureText(choice.text.toString()) + ctx.dp(16)).toInt()),
-            maxOf(ctx.dp(48), (choice.paint.fontSpacing + ctx.dp(12)).toInt())))
+            if (vertical) LinearLayout.LayoutParams.MATCH_PARENT else LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).also {
+            choice.minWidth = ctx.dp(if (vertical) 72 else 48)
+            choice.minHeight = ctx.dp(if (vertical) 36 else 48)
+        })
     }
     val bounds = android.graphics.Rect()
     if (!host.getGlobalVisibleRect(bounds)) { onDismiss(); return null }
@@ -106,31 +112,68 @@ internal fun showPlayerSpeedMenu(anchor: View, host: View, speeds: FloatArray, s
         onDismiss()
     }
     popup.showAsDropDown(anchor, left - location[0], top - location[1] - anchor.height, Gravity.LEFT)
-    scroll.post { scroll.smoothScrollTo(row.getChildAt(selected).left - popup.width / 2 + row.getChildAt(selected).width / 2, 0) }
+    scroll.post {
+        val item = row.getChildAt(selected)
+        if (vertical) scroll.scrollTo(0, item.top + (item.height - popup.height) / 2)
+        else scroll.scrollTo(item.left + (item.width - popup.width) / 2, 0)
+    }
     return popup
 }
 
 internal fun savedOnlinePlayMode(prefs: SharedPreferences): LocalPlayMode =
     LocalPlayMode.entries.firstOrNull { it.name == prefs.getString("online_queue_mode", null) } ?: LocalPlayMode.SEASON_SEQUENCE
 
-internal fun seasonModeChip(context: Context, mode: () -> LocalPlayMode, onPick: (LocalPlayMode) -> Unit) =
-    TextView(context).apply {
-        text = mode().label()
-        textSize = 11.5f
-        typeface = Ds.body(bold = true)
-        includeFontPadding = false
-        gravity = Gravity.CENTER
-        setTextColor(COLOR_ROSE)
-        background = Ds.pill(context, COLOR_ROSE_SOFT)
-        setPadding(dp(9), dp(5), dp(9), dp(5))
-        contentDescription = "合集播放模式：$text"
+internal class EpisodeModeButton(context: Context, mode: () -> LocalPlayMode, onPick: (LocalPlayMode) -> Unit) : android.widget.FrameLayout(context) {
+    private val icon = PlayModeIconView(context, mode(), COLOR_MUTED, 1.7f)
+
+    init {
+        addView(icon, LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        isFocusable = true
+        update(mode())
+        Ds.bindPressFeedback(this, 0.92f)
         setOnClickListener {
             val modes = LocalPlayMode.entries
-            showAnchoredMenu(this, modes.map { it.label() }, modes.indexOf(mode())) { i ->
-                onPick(modes[i])
-            }
+            showAnchoredMenu(this, modes.map { it.label() }, modes.indexOf(mode())) { i -> onPick(modes[i]) }
         }
     }
+
+    fun update(mode: LocalPlayMode) {
+        icon.update(mode, COLOR_MUTED)
+        contentDescription = "播放模式：${mode.label()}"
+    }
+}
+
+internal fun LinearLayout.addEpisodeActions(index: Int, total: Int, mode: () -> LocalPlayMode,
+    pick: (LocalPlayMode) -> Unit, open: () -> Unit): EpisodeModeButton {
+    val button = EpisodeModeButton(context, mode, pick)
+    addView(button, LinearLayout.LayoutParams(dp(48), dp(48)))
+    val all = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        isBaselineAligned = false
+        isFocusable = true
+        Ds.bindPressFeedback(this)
+        setOnClickListener { open() }
+        addView(TextView(context).apply {
+            text = if (index >= 0) "${index + 1}/$total" else "共${total}集"
+            textSize = 12f
+            typeface = Ds.body(true)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            isSingleLine = true
+            setTextColor(COLOR_ROSE)
+        })
+        addView(TextView(context).apply {
+            text = "全部"
+            textSize = 13f
+            includeFontPadding = false
+            isSingleLine = true
+            setTextColor(COLOR_MUTED)
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        addView(Ds.chevronRightIcon(context, COLOR_MUTED), LinearLayout.LayoutParams(dp(16), dp(16)))
+    }
+    addView(all, LinearLayout.LayoutParams(-2, dp(48)))
+    return button
+}
 
 /** 横条有可能在全屏隐藏状态下重建，等实际视口完成布局再居中并绑定可见卡片。 */
 internal fun HorizontalScrollView.bindEpisodeViewport(index: Int, step: Int, cardWidth: Int, total: Int, bind: (Int, Int) -> Unit) {

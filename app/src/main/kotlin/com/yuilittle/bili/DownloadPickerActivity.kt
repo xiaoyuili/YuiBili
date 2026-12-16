@@ -36,7 +36,7 @@ import java.util.Locale
 /**
  * 视频详情页进入的下载页：
  * - 单视频模式：展示封面/标题/UP主/时长等信息；提供「封面保存相册」「单音频下载」「选画质视频下载」。
- * - 当视频属于合集/多P时，右上角提供一眼可识别的「视频 | 合集」切换胶囊（默认高亮「视频」）。
+ * - 单个、分集、合集或收藏夹独立保留下载选项。
  * - 合集模式：顶部展示已选集数、全选/取消全选、排序（默认/从旧到新/从新到旧）、画质选择与「仅下载音频」开关；
  *   下方逐项展示封面（内嵌时长）、标题、发布时间与勾选框，底部确认统一入队。
  */
@@ -47,13 +47,25 @@ class DownloadPickerActivity : Activity() {
     private lateinit var qualities: List<DownloadQuality>
     private var selectedQuality: DownloadQuality? = null
 
-    private var isSeasonMode = false
-    private var sortOrder = DownloadManager.SeasonSortOrder.DEFAULT
-    private var audioOnlyInSeason = false
-    private val selectedEpisodes = HashSet<String>()
+    private class Group(val label: String, val id: String, val season: UgcSeason, var quality: DownloadQuality?) {
+        val entries = season.episodes.mapIndexed(::IndexedEpisode).distinctBy { it.key }
+        val selected = entries.filterNot { it.episode.charge }.mapTo(hashSetOf()) { it.key }
+        var order = DownloadManager.SeasonSortOrder.DEFAULT
+        var audio = false
+        var firstRow: Int? = null
+    }
 
-    private lateinit var tabVideoBtn: TextView
-    private lateinit var tabSeasonBtn: TextView
+    private val groups = mutableListOf<Group>()
+    private lateinit var group: Group
+    private val selectedEpisodes get() = group.selected
+    private var sortOrder: DownloadManager.SeasonSortOrder
+        get() = group.order
+        set(value) { group.order = value }
+    private var audioOnlyInSeason: Boolean
+        get() = group.audio
+        set(value) { group.audio = value }
+    private val tabs = mutableListOf<TextView>()
+    private lateinit var host: FrameLayout
     private lateinit var singlePage: ScrollView
     private lateinit var seasonPage: LinearLayout
 
@@ -70,14 +82,14 @@ class DownloadPickerActivity : Activity() {
     private lateinit var seasonConfirmBtn: TextView
 
     private var displayedEpisodes: List<IndexedEpisode> = emptyList()
-    /** 收藏夹下载态：队列来自收藏夹播放全部，用于改胶囊文案与分组 id。 */
-    private var favoritePlayback: FavoritePlayback? = null
+    private var savingCover = false
+    private val resolving = hashSetOf<String>()
 
     private class IndexedEpisode(
         val originalIndex: Int,
         val episode: UgcEpisode
     ) {
-        val key: String get() = "${episode.bvid}_${episode.aid}_${episode.cid}_$originalIndex"
+        val key = if (episode.cid > 0) "cid-${episode.cid}" else episode.bvid.ifBlank { "av-${episode.aid}" }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -100,51 +112,59 @@ class DownloadPickerActivity : Activity() {
             finish()
             return
         }
-        // 收藏夹播放态：把收藏夹队列包装成虚拟合集，复用合集下载列表
-        favoritePlayback = FavoritePlaybackLauncher.read(intent)
-        favoritePlayback?.let { fav ->
-            if (item.season == null && fav.entries.isNotEmpty()) {
-                item = item.copy(
-                    season = UgcSeason(
-                        id = fav.folderId,
-                        title = fav.folderName,
-                        cover = item.cover,
-                        episodes = fav.entries
-                    )
-                )
-            }
-        }
         qualities = availableDownloadQualities()
         selectedQuality = qualities.firstOrNull { !it.needsVip && it.qn == BiliPlayUrl.QUALITY_1080 }
             ?: qualities.firstOrNull { !it.needsVip }
             ?: qualities.firstOrNull()
 
-        item.season?.episodes?.forEachIndexed { idx, ep ->
-            if (!ep.charge) selectedEpisodes.add(episodeKey(ep, idx))
+        val parts = item.partSeason ?: item.season?.takeIf { it.isMultiPage }
+        parts?.takeIf { it.episodes.isNotEmpty() }?.let { season ->
+            val normalized = season.copy(isMultiPage = true, title = season.title.ifBlank { item.title },
+                cover = season.cover.ifBlank { item.cover }, episodes = season.episodes.map { ep ->
+                ep.copy(bvid = item.bvid, aid = item.aid, charge = item.charge || ep.charge,
+                    publishedAt = ep.publishedAt.takeIf { it > 0 } ?: item.publishedAt,
+                    cover = ep.cover.ifBlank { season.cover.ifBlank { item.cover } })
+            })
+            groups += Group("分集", "parts-${item.bvid.ifBlank { item.aid.toString() }}", normalized, selectedQuality)
+            val index = normalized.episodes.indexOfFirst { it.cid > 0 && it.cid == item.cid }
+            if (index >= 0) {
+                val ep = normalized.episodes[index]
+                item = item.copy(title = "P${index + 1} · ${ep.title.ifBlank { season.title }}",
+                    duration = ep.duration.takeIf { it > 0 } ?: item.duration, cover = ep.cover, charge = ep.charge)
+            }
+        }
+        val fav = FavoritePlaybackLauncher.read(intent)?.takeIf { it.entries.isNotEmpty() }
+        if (fav != null) {
+            groups += Group("收藏夹", "fav-${fav.folderId}",
+                UgcSeason(fav.folderId, fav.folderName, fav.entries.first().cover, fav.entries), selectedQuality)
+        } else {
+            item.season?.takeIf { !it.isMultiPage && it != parts && it.episodes.isNotEmpty() }?.let {
+                groups += Group("合集", "season-${it.id}", it, selectedQuality)
+            }
         }
 
         setContentView(buildUi())
     }
 
-    private fun episodeKey(ep: UgcEpisode, fallbackIndex: Int): String =
-        "${ep.bvid}_${ep.aid}_${ep.cid}_$fallbackIndex"
+    private val tabletSplit get() = LayoutMode.isTablet && resources.configuration.screenWidthDp >= 800
+    private val tabletEdge get() = if (resources.configuration.screenWidthDp >= 600) Ds.Space.xl else Ds.Space.lg
 
     private fun buildUi(): View {
-        val season = item.season
-        val hasSeason = season != null && season.episodes.isNotEmpty()
+        val hasSeason = groups.isNotEmpty()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Ds.colors.bg)
         }
 
-        // ── 顶栏：返回 + 标题 + 右上角「视频 | 合集」胶囊切换 ──
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(Ds.Space.sm), dp(Ds.Space.sm), dp(Ds.Space.lg), dp(Ds.Space.sm))
         }
-        topBar.addView(Ds.backIcon(this, Ds.colors.text) { finish() }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        val backSize = dp(if (LayoutMode.isTablet) Ds.Space.huge else 40)
+        if (LayoutMode.isTablet) topBar.setPadding(dp(tabletEdge - 12), dp(6), dp(tabletEdge), dp(6))
+        topBar.addView(Ds.backIcon(this, Ds.colors.text) { finish() }, LinearLayout.LayoutParams(backSize, backSize))
         topBar.addView(TextView(this).apply {
             text = "下载"
             textSize = 19f
@@ -154,6 +174,7 @@ class DownloadPickerActivity : Activity() {
         })
         topBar.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
 
+        root.addView(topBar, LinearLayout.LayoutParams(-1, -2))
         if (hasSeason) {
             val switcher = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -161,47 +182,49 @@ class DownloadPickerActivity : Activity() {
                 background = Ds.pill(this@DownloadPickerActivity, Ds.colors.surfaceRaised, Ds.colors.line)
                 setPadding(dp(3), dp(3), dp(3), dp(3))
             }
-            tabVideoBtn = TextView(this).apply {
-                text = "视频"
-                textSize = 12.5f
-                typeface = Ds.body(bold = true)
-                gravity = Gravity.CENTER
-                setPadding(dp(14), dp(6), dp(14), dp(6))
-                isClickable = true
-                Ds.bindPressFeedback(this, 0.94f)
-                setOnClickListener { switchMode(false) }
+            (listOf("单个") + groups.map { it.label }).forEachIndexed { index, label ->
+                val tab = TextView(this).apply {
+                    text = label
+                    textSize = 13f
+                    typeface = Ds.body(true)
+                    gravity = Gravity.CENTER
+                    if (LayoutMode.isTablet) {
+                        minimumHeight = dp(Ds.Space.huge)
+                        minimumWidth = dp(64)
+                        isSingleLine = true
+                        textSize = 14f
+                    }
+                    val pad = dp(if (resources.configuration.screenWidthDp < 360) 8 else 13)
+                    setPadding(pad, dp(8), pad, dp(8))
+                    isFocusable = true
+                    Ds.bindPressFeedback(this, 0.94f)
+                    setOnClickListener { switchMode(index) }
+                }
+                tabs += tab
+                switcher.addView(tab)
             }
-            tabSeasonBtn = TextView(this).apply {
-                text = if (favoritePlayback != null) "收藏夹" else "合集"
-                textSize = 12.5f
-                typeface = Ds.body(bold = true)
-                gravity = Gravity.CENTER
-                setPadding(dp(14), dp(6), dp(14), dp(6))
-                isClickable = true
-                Ds.bindPressFeedback(this, 0.94f)
-                setOnClickListener { switchMode(true) }
+            if (LayoutMode.isTablet) {
+                switcher.measure(0, 0)
+                topBar.measure(0, 0)
             }
-            switcher.addView(tabVideoBtn)
-            switcher.addView(tabSeasonBtn)
-            topBar.addView(switcher)
+            if (LayoutMode.isTablet && topBar.measuredWidth + switcher.measuredWidth > dp(resources.configuration.screenWidthDp)) {
+                root.addView(android.widget.HorizontalScrollView(this).apply {
+                    addView(switcher)
+                }, LinearLayout.LayoutParams(-2, -2).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(Ds.Space.sm)
+                })
+            } else topBar.addView(switcher)
         }
-        root.addView(topBar, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(View(this).apply { setBackgroundColor(Ds.colors.lineSoft) },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(this)))
 
-        val host = FrameLayout(this)
+        host = FrameLayout(this)
         singlePage = buildSingleVideoPage()
         host.addView(singlePage, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        if (hasSeason) {
-            seasonPage = buildSeasonPage(season!!)
-            seasonPage.visibility = View.GONE
-            host.addView(seasonPage, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-            updateSwitcherUi()
-        }
+        if (hasSeason) switchMode(0)
 
         // 平板宽屏铺满整幅容器，单视频与合集各自采用专属双栏布局（告别窄居中单列）
         root.addView(host, LinearLayout.LayoutParams(
@@ -209,23 +232,25 @@ class DownloadPickerActivity : Activity() {
         return root
     }
 
-    private fun switchMode(toSeason: Boolean) {
-        if (isSeasonMode == toSeason) return
-        isSeasonMode = toSeason
-        updateSwitcherUi()
-        singlePage.visibility = if (toSeason) View.GONE else View.VISIBLE
-        if (::seasonPage.isInitialized) {
-            seasonPage.visibility = if (toSeason) View.VISIBLE else View.GONE
+    private fun switchMode(index: Int) {
+        if (tabs[index].isSelected) return
+        tabs.forEachIndexed { i, tab ->
+            tab.isSelected = i == index
+            tab.setTextColor(if (tab.isSelected) Ds.colors.onAccent else Ds.colors.muted)
+            tab.background = if (tab.isSelected) Ds.pill(this, Ds.colors.accent) else null
         }
-    }
-
-    private fun updateSwitcherUi() {
-        if (!::tabVideoBtn.isInitialized || !::tabSeasonBtn.isInitialized) return
-        val videoActive = !isSeasonMode
-        tabVideoBtn.setTextColor(if (videoActive) Ds.colors.onAccent else Ds.colors.muted)
-        tabVideoBtn.background = if (videoActive) Ds.pill(this, Ds.colors.accent) else null
-        tabSeasonBtn.setTextColor(if (!videoActive) Ds.colors.onAccent else Ds.colors.muted)
-        tabSeasonBtn.background = if (!videoActive) Ds.pill(this, Ds.colors.accent) else null
+        if (::seasonPage.isInitialized && seasonPage.parent != null) {
+            group.firstRow = seasonListView.firstVisiblePosition
+            host.removeView(seasonPage)
+        }
+        singlePage.visibility = if (index == 0) View.VISIBLE else View.GONE
+        if (index == 0) return
+        val next = groups[index - 1]
+        if (!::group.isInitialized || next !== group) {
+            group = next
+            seasonPage = buildSeasonPage(group.season)
+        }
+        host.addView(seasonPage)
     }
 
     // ── 单视频下载页 ─────────────────────────────────────────
@@ -236,11 +261,11 @@ class DownloadPickerActivity : Activity() {
             overScrollMode = View.OVER_SCROLL_NEVER
             isFillViewport = true
         }
-        val isWide = LayoutMode.isWideScreen(this)
+        val isWide = tabletSplit
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            if (isWide) {
-                setPadding(dp(24), dp(22), dp(24), dp(28))
+            if (LayoutMode.isTablet) {
+                setPadding(dp(tabletEdge), dp(Ds.Space.lg), dp(tabletEdge), dp(Ds.Space.xl))
             } else {
                 setPadding(dp(16), dp(14), dp(16), dp(28))
             }
@@ -261,8 +286,11 @@ class DownloadPickerActivity : Activity() {
             if (coverUrl.isBlank()) {
                 Toast.makeText(this, "当前视频暂无封面", Toast.LENGTH_SHORT).show()
             } else {
+                if (savingCover) return@actionItemRow
+                savingCover = true
                 Toast.makeText(this, "正在保存封面…", Toast.LENGTH_SHORT).show()
                 ImagePreviewDialog.downloadImageToGallery(this, coverUrl) { msg ->
+                    savingCover = false
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -277,7 +305,8 @@ class DownloadPickerActivity : Activity() {
                 Toast.makeText(this, "充电专属视频暂不支持下载", Toast.LENGTH_SHORT).show()
                 return@actionItemRow
             }
-            DownloadManager.enqueueAudio(this, item)
+            if (alreadyQueued(item.cid, null)) return@actionItemRow
+            enqueueCurrent(null)
             Toast.makeText(this, "已加入音频下载队列", Toast.LENGTH_SHORT).show()
         })
 
@@ -306,8 +335,15 @@ class DownloadPickerActivity : Activity() {
             textSize = 14f
             typeface = Ds.body(bold = true)
             setTextColor(Ds.colors.text)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        qualityPickerRow.addView(qualityNameText)
+        }, if (LayoutMode.isTablet) LinearLayout.LayoutParams(-2, -2) else LinearLayout.LayoutParams(0, -2, 1f))
+        if (LayoutMode.isTablet) {
+            qualityPickerRow.minimumHeight = dp(52)
+            qualityPickerRow.isFocusable = true
+            qualityNameText.gravity = Gravity.END
+            qualityPickerRow.addView(qualityNameText, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                marginStart = dp(Ds.Space.sm)
+            })
+        } else qualityPickerRow.addView(qualityNameText)
         qualityPickerRow.addView(Ds.chevronRightIcon(this, Ds.colors.muted),
             LinearLayout.LayoutParams(dp(14), dp(14)).apply { leftMargin = dp(6) })
 
@@ -329,7 +365,8 @@ class DownloadPickerActivity : Activity() {
                     Toast.makeText(this@DownloadPickerActivity, "${q.label} 需要大会员权限", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                DownloadManager.enqueueVideo(this@DownloadPickerActivity, item, q.qn, q.label)
+                if (alreadyQueued(item.cid, q)) return@setOnClickListener
+                enqueueCurrent(q)
                 Toast.makeText(this@DownloadPickerActivity, "已加入视频下载：${q.label}", Toast.LENGTH_SHORT).show()
             }
         }
@@ -340,7 +377,6 @@ class DownloadPickerActivity : Activity() {
                 selectedQuality = q
                 qualityNameText.text = qLabel(q)
                 downloadVideoBtn.text = "下载视频 · ${q.label}"
-                if (::seasonQualityValue.isInitialized) seasonQualityValue.text = qLabel(q)
             }
         }
 
@@ -377,7 +413,7 @@ class DownloadPickerActivity : Activity() {
             content.addView(videoCard)
         }
 
-        scroll.addView(content)
+        scroll.addView(LayoutMode.wrapCenteredForTablet(this, content, maxDp = 1160, horizontalPaddingDp = 0))
         return scroll
     }
 
@@ -405,10 +441,12 @@ class DownloadPickerActivity : Activity() {
         val coverUrl = item.cover
         if (coverUrl.isNotBlank()) {
             CoverLoader.load(img, coverUrl + "@640w_400h.webp")
-            coverHost.isClickable = true
+            coverHost.isFocusable = true
+            coverHost.contentDescription = "预览封面"
+            Ds.bindPressFeedback(coverHost)
             coverHost.setOnClickListener { ImagePreviewDialog.show(this, listOf(coverUrl), 0) }
         }
-        val previewW = ((resources.displayMetrics.widthPixels - dp(68)) * 0.44f - dp(32)).toInt().coerceAtLeast(dp(220))
+        val previewW = ((LayoutMode.centeredMaxWidthPx(this, 1160) - dp(68)) * 0.44f - dp(32)).toInt().coerceAtLeast(dp(220))
         val previewH = (previewW * 9f / 16f).toInt().coerceIn(dp(150), dp(260))
         card.addView(coverHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, previewH))
 
@@ -476,9 +514,13 @@ class DownloadPickerActivity : Activity() {
         }
         val coverUrl = item.cover
         if (coverUrl.isNotBlank()) CoverLoader.load(img, coverUrl + "@480w_300h.webp")
-        card.addView(coverHost, LinearLayout.LayoutParams(dp(120), dp(74)))
+        val smallCover = LayoutMode.isTablet && resources.configuration.screenWidthDp < 420
+        card.addView(coverHost, if (smallCover) LinearLayout.LayoutParams(dp(88), dp(55))
+            else LinearLayout.LayoutParams(dp(120), dp(74)))
         if (coverUrl.isNotBlank()) {
-            coverHost.isClickable = true
+            coverHost.isFocusable = true
+            coverHost.contentDescription = "预览封面"
+            Ds.bindPressFeedback(coverHost)
             coverHost.setOnClickListener {
                 ImagePreviewDialog.show(this, listOf(coverUrl), 0)
             }
@@ -490,10 +532,10 @@ class DownloadPickerActivity : Activity() {
         }
         info.addView(TextView(this).apply {
             text = item.title
-            textSize = 15f
+            textSize = if (LayoutMode.isTablet) 16f else 15f
             typeface = Ds.display(bold = true)
             setTextColor(Ds.colors.text)
-            maxLines = 2
+            maxLines = if (LayoutMode.isTablet) 3 else 2
             ellipsize = TextUtils.TruncateAt.END
             setLineSpacing(dp(2).toFloat(), 1f)
         })
@@ -583,6 +625,8 @@ class DownloadPickerActivity : Activity() {
             strokeJoin = Paint.Join.ROUND
         }
 
+        private val path = Path()
+
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
             // 图形整体上移，给底部下箭头留位
@@ -594,7 +638,8 @@ class DownloadPickerActivity : Activity() {
                         cx - 6f * s, cy - 4.6f * s, cx + 6f * s, cy + 4.6f * s,
                         1.5f * s, 1.5f * s, paint
                     )
-                    val peaks = Path().apply {
+                    val peaks = path.apply {
+                        rewind()
                         moveTo(cx - 4.8f * s, cy + 2.2f * s)
                         lineTo(cx - 1.6f * s, cy - 1.4f * s)
                         lineTo(cx + 1.0f * s, cy + 1.4f * s)
@@ -618,7 +663,8 @@ class DownloadPickerActivity : Activity() {
             // 右下角小下箭头：箭头尾部短横，与图形本身区分开
             paint.style = Paint.Style.STROKE
             canvas.drawLine(cx + 4.6f * s, cy + 7.4f * s, cx + 4.6f * s, cy + 11.0f * s, paint)
-            val arrow = Path().apply {
+            val arrow = path.apply {
+                rewind()
                 moveTo(cx + 3.0f * s, cy + 9.6f * s)
                 lineTo(cx + 4.6f * s, cy + 11.4f * s)
                 lineTo(cx + 6.2f * s, cy + 9.6f * s)
@@ -630,6 +676,24 @@ class DownloadPickerActivity : Activity() {
     // ── 合集下载页 ──────────────────────────────────────────
 
     private fun buildSeasonPage(season: UgcSeason): LinearLayout {
+        val config = resources.configuration
+        val tablet = LayoutMode.isTablet
+        val isWide = if (tablet) tabletSplit else config.screenHeightDp < 440 && config.screenWidthDp >= 600
+        val paneWidth = when {
+            tablet -> (config.screenWidthDp / 3).coerceIn(352, 400)
+            config.screenWidthDp < 720 -> 292
+            else -> 320
+        }
+        val edge = if (isWide) Ds.Space.lg else tabletEdge
+        val listWidth = config.screenWidthDp - edge * 2 - (if (isWide) paneWidth + 1 else 0)
+        val gap = Ds.Space.md
+        val minCard = 344 + (160 * (config.fontScale - 1f).coerceAtLeast(0f)).toInt()
+        val columns = when {
+            tablet -> ((listWidth + gap) / (minCard + gap)).coerceIn(1, 3)
+            isWide -> ((config.screenWidthDp - paneWidth - 32) / 310).coerceIn(1, 3)
+            else -> 1
+        }
+        val stackOptions = tablet && (isWide || listWidth < 440 * config.fontScale)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -644,10 +708,10 @@ class DownloadPickerActivity : Activity() {
         // 第 1 行：合集标题 + 集数
         controlCard.addView(TextView(this).apply {
             text = season.title.ifBlank { item.title }
-            textSize = 14.5f
+            textSize = if (tablet) 16f else 14.5f
             typeface = Ds.display(bold = true)
             setTextColor(Ds.colors.text)
-            maxLines = 1
+            maxLines = if (tablet) 2 else 1
             ellipsize = TextUtils.TruncateAt.END
         })
 
@@ -703,6 +767,20 @@ class DownloadPickerActivity : Activity() {
             setOnClickListener { toggleSeasonSelectAll() }
         }
         topActionRow.addView(seasonSelectAllBtn)
+        if (tablet) {
+            topActionRow.setPadding(0, dp(Ds.Space.sm), 0, dp(Ds.Space.sm))
+            sortBtn.isFocusable = true
+            sortBtn.minimumHeight = dp(44)
+            seasonSelectAllBtn.isFocusable = true
+            seasonSelectAllBtn.gravity = Gravity.CENTER
+            seasonSelectAllBtn.minHeight = dp(44)
+            if ((if (isWide) paneWidth else listWidth) < 320 * config.fontScale) {
+                topActionRow.removeView(seasonCountLabel)
+                controlCard.addView(seasonCountLabel, LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = dp(Ds.Space.sm)
+                })
+            }
+        }
         controlCard.addView(topActionRow)
 
         controlCard.addView(divider(0, 0))
@@ -711,6 +789,7 @@ class DownloadPickerActivity : Activity() {
         val optionsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            if (stackOptions) orientation = LinearLayout.VERTICAL
             setPadding(0, dp(10), 0, dp(2))
         }
         seasonQualityRow = LinearLayout(this).apply {
@@ -720,8 +799,8 @@ class DownloadPickerActivity : Activity() {
             Ds.bindPressFeedback(this, 0.96f)
             setOnClickListener {
                 if (audioOnlyInSeason || qualities.isEmpty()) return@setOnClickListener
-                showQualitySheet(qualities, selectedQuality) { q ->
-                    selectedQuality = q
+                showQualitySheet(qualities, group.quality) { q ->
+                    group.quality = q
                     seasonQualityValue.text = qLabel(q)
                 }
             }
@@ -732,7 +811,7 @@ class DownloadPickerActivity : Activity() {
             setTextColor(Ds.colors.muted)
         })
         seasonQualityValue = TextView(this).apply {
-            text = selectedQuality?.let { qLabel(it) } ?: "自动"
+            text = group.quality?.let { qLabel(it) } ?: "自动"
             textSize = 13f
             typeface = Ds.body(bold = true)
             setTextColor(Ds.colors.text)
@@ -744,10 +823,18 @@ class DownloadPickerActivity : Activity() {
         seasonQualityRow.addView(Ds.chevronRightIcon(this, Ds.colors.muted),
             LinearLayout.LayoutParams(dp(12), dp(12)).apply { leftMargin = dp(4); rightMargin = dp(12) })
 
-        optionsRow.addView(seasonQualityRow, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (tablet) {
+            seasonQualityRow.minimumHeight = dp(Ds.Space.huge)
+            seasonQualityRow.isFocusable = true
+            seasonQualityRow.background = Ds.card(this, Ds.colors.surfaceRaised, null, Ds.Radius.control)
+            seasonQualityRow.setPadding(dp(Ds.Space.md), dp(Ds.Space.sm), 0, dp(Ds.Space.sm))
+            seasonQualityValue.maxLines = 2
+            seasonQualityValue.setTextColor(Ds.colors.accent)
+        }
+        optionsRow.addView(seasonQualityRow, if (stackOptions) LinearLayout.LayoutParams(-1, -2)
+            else LinearLayout.LayoutParams(0, -2, 1f))
 
-        optionsRow.addView(TextView(this).apply {
+        if (!tablet) optionsRow.addView(TextView(this).apply {
             text = "仅音频"
             textSize = 13f
             typeface = Ds.body(bold = true)
@@ -757,25 +844,34 @@ class DownloadPickerActivity : Activity() {
             rightMargin = dp(6)
         })
         seasonAudioSwitch = Switch(this).apply {
+            contentDescription = "仅音频"
             isChecked = audioOnlyInSeason
             buttonTintList = switchTint()
             trackTintList = switchTint()
-            scaleX = 0.88f
-            scaleY = 0.88f
+            if (tablet) {
+                text = "仅音频"
+                textSize = 14f
+                typeface = Ds.body(true)
+                setTextColor(Ds.colors.text)
+                switchPadding = dp(Ds.Space.sm)
+                minimumHeight = dp(Ds.Space.huge)
+                if (!stackOptions) setPadding(dp(Ds.Space.lg), 0, 0, 0)
+            } else {
+                scaleX = 0.88f
+                scaleY = 0.88f
+            }
             setOnCheckedChangeListener { _, checked ->
                 audioOnlyInSeason = checked
+                seasonQualityRow.isEnabled = !checked
                 seasonQualityRow.alpha = if (checked) 0.4f else 1f
                 refreshSeasonSummary()
             }
         }
-        optionsRow.addView(seasonAudioSwitch)
+        seasonQualityRow.isEnabled = !audioOnlyInSeason
+        seasonQualityRow.alpha = if (audioOnlyInSeason) 0.4f else 1f
+        if (stackOptions) optionsRow.addView(seasonAudioSwitch, LinearLayout.LayoutParams(-1, -2))
+        else optionsRow.addView(seasonAudioSwitch)
         controlCard.addView(optionsRow)
-
-        val isWide = LayoutMode.isWideScreen(this)
-        val navH = runCatching {
-            resources.getIdentifier("navigation_bar_height", "dimen", "android")
-                .takeIf { it > 0 }?.let { resources.getDimensionPixelSize(it) } ?: 0
-        }.getOrDefault(0)
 
         seasonConfirmBtn = TextView(this).apply {
             textSize = 15f
@@ -792,20 +888,21 @@ class DownloadPickerActivity : Activity() {
             divider = null
             dividerHeight = 0
             clipToPadding = false
-            setPadding(if (isWide) dp(16) else dp(14), dp(12), if (isWide) dp(20) else dp(14), dp(20) + navH)
+            if (tablet) setPadding(dp(edge), dp(if (isWide) edge else gap), dp(edge), 0)
+            else setPadding(dp(Ds.Space.md), dp(Ds.Space.sm), dp(Ds.Space.md), 0)
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             setSelector(android.R.color.transparent)
         }
-        seasonListView.adapter = SeasonEpisodeAdapter(cols = if (isWide) 2 else 1)
+        seasonListView.adapter = SeasonEpisodeAdapter(cols = columns)
 
         if (isWide) {
-            // 平板宽屏双栏：左侧 316dp 固定控制面板（含大封面摘要 + 全选/排序/画质/仅音频 + 确认下载主按钮），右侧 2 列分集网格
             root.orientation = LinearLayout.HORIZONTAL
             val leftPane = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Ds.colors.surface)
-                setPadding(dp(18), dp(16), dp(18), dp(18) + navH)
+                val inset = dp(if (tablet) edge else 12)
+                setPadding(inset, inset, inset, inset)
             }
             val heroCoverHost = FrameLayout(this).apply {
                 setBackgroundColor(Ds.colors.cover)
@@ -814,24 +911,35 @@ class DownloadPickerActivity : Activity() {
             val heroCover = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
             heroCoverHost.addView(heroCover, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-            val cUrl = season.cover.ifBlank { item.cover }
-            if (cUrl.isNotBlank()) CoverLoader.load(heroCover, cUrl + "@480w_300h.webp")
-            leftPane.addView(heroCoverHost, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(148)).apply { bottomMargin = dp(12) })
+            if (config.screenHeightDp >= 520 && season.cover.isNotBlank()) {
+                CoverLoader.load(heroCover, season.cover + "@480w_300h.webp")
+                leftPane.addView(heroCoverHost, LinearLayout.LayoutParams(-1, dp(148)).apply { bottomMargin = dp(12) })
+            }
             leftPane.addView(controlCard, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             leftPane.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
             leftPane.addView(seasonConfirmBtn, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(14) })
 
-            root.addView(leftPane, LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.MATCH_PARENT))
+            root.addView(ScrollView(this).apply {
+                isFillViewport = true
+                addView(leftPane)
+            }, LinearLayout.LayoutParams(dp(paneWidth), LinearLayout.LayoutParams.MATCH_PARENT))
             root.addView(View(this).apply { setBackgroundColor(Ds.colors.lineSoft) },
                 LinearLayout.LayoutParams(Ds.hairline(this), LinearLayout.LayoutParams.MATCH_PARENT))
             root.addView(seasonListView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         } else {
-            root.addView(controlCard, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(14); rightMargin = dp(14); topMargin = dp(12)
+            val controls = if (tablet) object : ScrollView(this) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    // 短窗口也要给列表和确认按钮留出空间。
+                    val limit = MeasureSpec.getSize(heightMeasureSpec) / 2
+                    super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST))
+                }
+            }.apply { addView(controlCard) } else controlCard
+            root.addView(controls, LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = dp(if (tablet) edge else 14)
+                rightMargin = leftMargin
+                topMargin = dp(if (tablet) Ds.Space.lg else 12)
             })
             root.addView(seasonListView, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -839,12 +947,9 @@ class DownloadPickerActivity : Activity() {
             val bottomBar = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Ds.colors.surface)
-                setPadding(dp(16), dp(10), dp(16), dp(12) + navH)
+                val inset = dp(if (tablet) edge else 16)
+                setPadding(inset, dp(8), inset, dp(12))
             }
-            bottomBar.addView(View(this).apply { setBackgroundColor(Ds.colors.lineSoft) },
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(this)).apply {
-                    bottomMargin = dp(10)
-                })
             bottomBar.addView(seasonConfirmBtn, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
             root.addView(bottomBar, LinearLayout.LayoutParams(
@@ -852,21 +957,18 @@ class DownloadPickerActivity : Activity() {
         }
 
         refreshSeasonEpisodesList()
+        val current = displayedEpisodes.indexOfFirst { it.episode.cid > 0 && it.episode.cid == item.cid }
+        seasonListView.setSelection(group.firstRow ?: (current / columns - 1).coerceAtLeast(0))
         return root
     }
 
     private fun refreshSeasonEpisodesList() {
-        val episodes = item.season?.episodes.orEmpty()
-        val indexed = episodes.mapIndexed { idx, ep -> IndexedEpisode(idx, ep) }
-        val sortedEps = DownloadManager.sortEpisodes(episodes, sortOrder)
-        val byIdentity = indexed.groupBy { System.identityHashCode(it.episode) }
-        val consumed = HashMap<Int, Int>()
-        displayedEpisodes = sortedEps.map { ep ->
-            val identity = System.identityHashCode(ep)
-            val list = byIdentity[identity].orEmpty()
-            val pos = consumed[identity] ?: 0
-            consumed[identity] = pos + 1
-            list.getOrElse(pos) { IndexedEpisode(0, ep) }
+        val entries = group.entries
+        displayedEpisodes = if (group.season.isMultiPage) {
+            if (sortOrder == DownloadManager.SeasonSortOrder.NEWEST_FIRST) entries.asReversed() else entries
+        } else {
+            val byEpisode = entries.associateBy { it.episode }
+            DownloadManager.sortEpisodes(entries.map { it.episode }, sortOrder).map { byEpisode.getValue(it) }
         }
         (seasonListView.adapter as? BaseAdapter)?.notifyDataSetChanged()
         refreshSeasonSummary()
@@ -885,7 +987,7 @@ class DownloadPickerActivity : Activity() {
     }
 
     private fun refreshSeasonSummary() {
-        val total = item.season?.episodes?.size ?: 0
+        val total = displayedEpisodes.size
         val downloadables = displayedEpisodes.filter { !it.episode.charge }
         val selectedCount = downloadables.count { it.key in selectedEpisodes }
         seasonCountLabel.text = "已选 $selectedCount / $total 集"
@@ -893,7 +995,32 @@ class DownloadPickerActivity : Activity() {
         seasonSelectAllBtn.text = if (allSelected) "取消全选" else "全选"
         val modeLabel = if (audioOnlyInSeason) "音频" else "视频"
         seasonConfirmBtn.text = if (selectedCount == 0) "请选择要下载的分集" else "下载已选 $selectedCount 集（$modeLabel）"
+        seasonConfirmBtn.isEnabled = selectedCount > 0
         seasonConfirmBtn.alpha = if (selectedCount == 0) 0.5f else 1f
+    }
+
+    private fun enqueueCurrent(q: DownloadQuality?) {
+        val parts = groups.firstOrNull { it.season.isMultiPage }
+        val current = parts?.entries?.firstOrNull { it.episode.cid == item.cid }
+        if (parts != null && current != null) {
+            enqueueEpisode(current.episode, current.originalIndex + 1, parts.id,
+                parts.season.title.ifBlank { item.title }, parts.season.cover, q)
+        } else if (q == null) {
+            DownloadManager.enqueueAudio(this, item)
+        } else {
+            DownloadManager.enqueueVideo(this, item, q.qn, q.label)
+        }
+    }
+
+    private fun existingCids(q: DownloadQuality?) = DownloadManager.snapshot().filter {
+        if (q == null) it.type == DownloadManager.TYPE_AUDIO
+        else it.type == DownloadManager.TYPE_VIDEO && it.quality == q.qn
+    }.mapTo(hashSetOf()) { it.cid }
+
+    private fun alreadyQueued(cid: Long, q: DownloadQuality?): Boolean {
+        if (cid > 0 && cid !in existingCids(q)) return false
+        Toast.makeText(this, if (cid <= 0) "分集信息缺失" else "下载管理中已有该任务", Toast.LENGTH_SHORT).show()
+        return true
     }
 
     private fun enqueueSelectedSeasonEpisodes(season: UgcSeason) {
@@ -902,34 +1029,51 @@ class DownloadPickerActivity : Activity() {
             Toast.makeText(this, "请先选择要下载的分集", Toast.LENGTH_SHORT).show()
             return
         }
-        val groupId = if (favoritePlayback != null) "fav-${season.id}" else "season-${season.id}"
+        val groupId = group.id
         val groupTitle = season.title.ifBlank { item.title }
-        val groupCover = season.cover.ifBlank { item.cover }
-        val q = if (audioOnlyInSeason) null else selectedQuality
+        val groupCover = season.cover
+        val q = if (audioOnlyInSeason) null else (group.quality ?: return)
         if (q != null && q.needsVip && !BiliSessionStore.isBigVip()) {
             Toast.makeText(this, "${q.label} 需要大会员权限", Toast.LENGTH_SHORT).show()
             return
         }
+        val existing = existingCids(q)
+        var added = 0
+        var pending = 0
         for (entry in chosen) {
             val ep = entry.episode
             val episodeNo = entry.originalIndex + 1
             // 收藏夹队列的 cid 可能为 0，先拉详情补全再入队
-            if (ep.cid <= 0L && ep.bvid.isNotBlank()) {
+            if (ep.cid <= 0L) {
+                val requestKey = "${entry.key}:${q?.qn}"
+                if (season.isMultiPage || !resolving.add(requestKey)) continue
+                pending++
                 BiliApi.fetchDetail(ep.bvid, ep.aid) { detail, _, error ->
+                    resolving.remove(requestKey)
                     if (isFinishing || isDestroyed) return@fetchDetail
                     val cid = detail?.cid ?: 0L
-                    if (cid <= 0L) {
+                    if (detail == null || cid <= 0L || detail.charge) {
                         Toast.makeText(this, "「${ep.title}」获取分集信息失败${error?.let { "：$it" }.orEmpty()}", Toast.LENGTH_SHORT).show()
                         return@fetchDetail
                     }
-                    enqueueEpisode(ep.copy(cid = cid), episodeNo, groupId, groupTitle, groupCover, q)
+                    if (cid in existingCids(q)) return@fetchDetail
+                    enqueueEpisode(ep.copy(cid = cid, aid = detail.aid, bvid = detail.bvid,
+                        cover = ep.cover.ifBlank { detail.cover }, owner = ep.owner.ifBlank { detail.owner },
+                        duration = detail.duration, publishedAt = detail.publishedAt),
+                        episodeNo, groupId, groupTitle, groupCover, q)
                 }
-            } else {
+            } else if (existing.add(ep.cid)) {
                 enqueueEpisode(ep, episodeNo, groupId, groupTitle, groupCover, q)
+                added++
             }
         }
         val modeLabel = if (audioOnlyInSeason) "音频" else "视频"
-        Toast.makeText(this, "已加入 ${chosen.size} 个${modeLabel}到下载队列", Toast.LENGTH_SHORT).show()
+        val message = when {
+            pending > 0 -> "已加入 $added 个$modeLabel，正在获取 $pending 个视频信息"
+            added > 0 -> "已加入 $added 个${modeLabel}到下载队列"
+            else -> "没有可新增的下载任务"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     /** q 为 null 表示仅音频。 */
@@ -944,9 +1088,10 @@ class DownloadPickerActivity : Activity() {
         val epItem = item.copy(
             bvid = ep.bvid, aid = ep.aid, cid = ep.cid,
             title = ep.title, duration = ep.duration,
-            publishedAt = ep.publishedAt.takeIf { it > 0L } ?: item.publishedAt,
-            charge = ep.charge,
-            cover = ep.cover.ifBlank { item.cover }
+            publishedAt = ep.publishedAt,
+            owner = ep.owner.ifBlank { if (groupId.startsWith("fav-")) "" else item.owner },
+            charge = ep.charge, season = null, partSeason = null,
+            cover = ep.cover.ifBlank { groupCover }
         )
         if (q == null) {
             DownloadManager.enqueueAudio(this, epItem, groupId, groupTitle, groupCover, episodeNo)
@@ -956,7 +1101,10 @@ class DownloadPickerActivity : Activity() {
     }
 
     private fun showSeasonSortSheet() {
-        val options = listOf(
+        val options = if (group.season.isMultiPage) listOf(
+            DownloadManager.SeasonSortOrder.DEFAULT to "按分集正序",
+            DownloadManager.SeasonSortOrder.NEWEST_FIRST to "按分集倒序"
+        ) else listOf(
             DownloadManager.SeasonSortOrder.DEFAULT to "默认排序",
             DownloadManager.SeasonSortOrder.OLDEST_FIRST to "发布时间从旧到新",
             DownloadManager.SeasonSortOrder.NEWEST_FIRST to "发布时间从新到旧"
@@ -973,7 +1121,7 @@ class DownloadPickerActivity : Activity() {
             setPadding(dp(18), dp(18), dp(18), dp(14))
         }
         root.addView(TextView(this).apply {
-            text = "合集分集排序"
+            text = "${group.label}排序"
             textSize = 16f
             typeface = Ds.display(bold = true)
             setTextColor(Ds.colors.text)
@@ -995,7 +1143,8 @@ class DownloadPickerActivity : Activity() {
                     Ds.Radius.control,
                     0
                 )
-                isClickable = true
+                isFocusable = true
+                Ds.bindPressFeedback(this)
                 setOnClickListener {
                     sortOrder = order
                     seasonSortLabel.text = sortLabel(order)
@@ -1003,6 +1152,7 @@ class DownloadPickerActivity : Activity() {
                     seasonSortIcon?.update(order, sortTint(order))
                     seasonSortChip.background = sortChipBackground(order)
                     refreshSeasonEpisodesList()
+                    seasonListView.setSelection(0)
                     dialog.dismiss()
                 }
             }
@@ -1022,7 +1172,11 @@ class DownloadPickerActivity : Activity() {
         LayoutMode.applyDialogWidth(dialog, this, maxTabletDp = 460, phoneMarginDp = 24)
     }
 
-    private fun sortLabel(order: DownloadManager.SeasonSortOrder): String = order.seasonLabel()
+    private fun sortLabel(order: DownloadManager.SeasonSortOrder): String = when {
+        !group.season.isMultiPage -> order.seasonLabel()
+        order == DownloadManager.SeasonSortOrder.NEWEST_FIRST -> "倒序"
+        else -> "正序"
+    }
 
     private fun sortTint(order: DownloadManager.SeasonSortOrder): Int =
         if (order == DownloadManager.SeasonSortOrder.DEFAULT) Ds.colors.muted else Ds.colors.accent
@@ -1049,7 +1203,9 @@ class DownloadPickerActivity : Activity() {
                     Ds.colors.lineSoft,
                     Ds.Radius.card
                 )
-                setPadding(dp(10), dp(10), dp(10), dp(10))
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                isFocusable = true
+                Ds.bindPressFeedback(this, 0.98f)
             }
             val thumbHost = FrameLayout(this@DownloadPickerActivity).apply {
                 setBackgroundColor(Ds.colors.cover)
@@ -1066,14 +1222,17 @@ class DownloadPickerActivity : Activity() {
                 Gravity.BOTTOM or Gravity.END).apply {
                 rightMargin = dp(4); bottomMargin = dp(4)
             })
-            card.addView(thumbHost, LinearLayout.LayoutParams(dp(96), dp(58)))
+            val compact = group.season.isMultiPage || resources.configuration.screenWidthDp < 720 ||
+                (LayoutMode.isTablet && cols > 1)
+            card.addView(thumbHost, LinearLayout.LayoutParams(
+                dp(if (compact) 76 else 92), dp(if (compact) 48 else 56)))
 
             val textCol = LinearLayout(this@DownloadPickerActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_VERTICAL
             }
             val titleTv = TextView(this@DownloadPickerActivity).apply {
-                textSize = 13.5f
+                textSize = if (LayoutMode.isTablet) 14.5f else 13.5f
                 typeface = Ds.body(bold = true)
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
@@ -1114,6 +1273,7 @@ class DownloadPickerActivity : Activity() {
             if (entry == null) {
                 holder.card.visibility = View.INVISIBLE
                 holder.card.isClickable = false
+                holder.boundCover = null
                 CoverLoader.clear(holder.thumb)
                 return
             }
@@ -1122,11 +1282,11 @@ class DownloadPickerActivity : Activity() {
             val ep = entry.episode
             val isChecked = !ep.charge && entry.key in selectedEpisodes
 
-            val coverUrl = ep.cover.ifBlank { item.cover }
-            if (coverUrl.isNotBlank()) {
-                CoverLoader.load(holder.thumb, coverUrl + "@320w_200h.webp")
-            } else {
+            val coverUrl = ep.cover.ifBlank { group.season.cover }
+            if (holder.boundCover != coverUrl) {
                 CoverLoader.clear(holder.thumb)
+                holder.boundCover = coverUrl
+                if (coverUrl.isNotBlank()) CoverLoader.load(holder.thumb, coverUrl + "@320w_200h.webp")
             }
             if (ep.duration > 0) {
                 holder.durationBadge.text = formatDuration(ep.duration)
@@ -1135,15 +1295,23 @@ class DownloadPickerActivity : Activity() {
                 holder.durationBadge.visibility = View.GONE
             }
 
+            val current = ep.cid > 0 && ep.cid == item.cid
             holder.titleTv.text = ep.title
-            holder.titleTv.setTextColor(if (ep.charge) Ds.colors.muted else Ds.colors.text)
+            holder.titleTv.setTextColor(when {
+                ep.charge -> Ds.colors.muted
+                current -> Ds.colors.accent
+                else -> Ds.colors.text
+            })
             val pub = if (ep.publishedAt > 0L) formatDate(ep.publishedAt) else "P${entry.originalIndex + 1}"
             holder.metaTv.text = buildString {
-                append("P${entry.originalIndex + 1}")
-                if (ep.publishedAt > 0L) append(" · ").append(pub)
+                if (current) append("当前 · ")
+                if (group.season.isMultiPage) append("P${entry.originalIndex + 1}")
+                else append("第 ${entry.originalIndex + 1} 集")
+                if (!group.season.isMultiPage && ep.publishedAt > 0L) append(" · ").append(pub)
                 if (ep.charge) append(" · 充电专属")
             }
 
+            holder.card.contentDescription = "${holder.metaTv.text}，${ep.title}，${if (isChecked) "已选" else "未选"}"
             holder.checkBox.isEnabled = !ep.charge
             holder.checkBox.isChecked = isChecked
             holder.card.background = if (isChecked) {
@@ -1169,13 +1337,14 @@ class DownloadPickerActivity : Activity() {
             if (convertView == null) {
                 row = LinearLayout(this@DownloadPickerActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, 0, 0, dp(if (cols > 1) 10 else 8))
+                    setPadding(0, 0, 0, dp(if (LayoutMode.isTablet) Ds.Space.md else if (cols > 1) 10 else 8))
                 }
                 val list = ArrayList<EpisodeHolder>(cols)
                 for (c in 0 until cols) {
                     val (card, holder) = createEpisodeCard()
                     row.addView(card, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (c < cols - 1) rightMargin = dp(10)
+                        if (LayoutMode.isTablet) height = LinearLayout.LayoutParams.MATCH_PARENT
+                        if (c < cols - 1) rightMargin = dp(if (LayoutMode.isTablet) Ds.Space.md else 10)
                     })
                     list.add(holder)
                 }
@@ -1200,7 +1369,8 @@ class DownloadPickerActivity : Activity() {
         val durationBadge: TextView,
         val titleTv: TextView,
         val metaTv: TextView,
-        val checkBox: CheckBox
+        val checkBox: CheckBox,
+        var boundCover: String? = null
     )
 
     // ── 画质选择弹窗 & 辅助 ──────────────────────────────────
@@ -1214,7 +1384,7 @@ class DownloadPickerActivity : Activity() {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dialog.setCanceledOnTouchOutside(true)
-        dialog.window?.attributes?.gravity = Gravity.BOTTOM
+        if (!LayoutMode.isTablet) dialog.window?.attributes?.gravity = Gravity.BOTTOM
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1244,7 +1414,8 @@ class DownloadPickerActivity : Activity() {
                     Ds.Radius.control,
                     0
                 )
-                isClickable = true
+                isFocusable = true
+                Ds.bindPressFeedback(this)
                 setOnClickListener {
                     onPick(q)
                     dialog.dismiss()
@@ -1255,7 +1426,7 @@ class DownloadPickerActivity : Activity() {
                 textSize = 14f
                 typeface = Ds.body(bold = selected)
                 setTextColor(if (selected) Ds.colors.accent else Ds.colors.text)
-                maxLines = 1
+                maxLines = if (LayoutMode.isTablet) 2 else 1
                 ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             if (q.needsVip) {
@@ -1276,7 +1447,7 @@ class DownloadPickerActivity : Activity() {
             }
             root.addView(row)
         }
-        dialog.setContentView(root)
+        dialog.setContentView(if (LayoutMode.isTablet) ScrollView(this).apply { addView(root) } else root)
         dialog.show()
         LayoutMode.applyDialogWidth(dialog, this, maxTabletDp = 460, phoneMarginDp = 24)
     }
@@ -1286,8 +1457,8 @@ class DownloadPickerActivity : Activity() {
         textSize = 10f
         typeface = Ds.body(bold = true)
         fontFeatureSettings = "tnum"
-        setTextColor(Color.WHITE)
-        background = Ds.card(this@DownloadPickerActivity, 0xA8000000.toInt(), null, 4, 0)
+        setTextColor(Ds.colors.onAccent)
+        background = Ds.card(this@DownloadPickerActivity, Ds.colors.scrim, null, 4, 0)
         setPadding(dp(5), dp(1), dp(5), dp(1))
     }
 
@@ -1361,8 +1532,8 @@ class DownloadPickerActivity : Activity() {
             put("liked", item.liked)
             put("following", item.following)
             put("charge", item.charge)
-            item.season?.let { s ->
-                put("season", JSONObject().apply {
+            fun writeSeason(key: String, s: UgcSeason) {
+                put(key, JSONObject().apply {
                     put("id", s.id)
                     put("title", s.title)
                     put("cover", s.cover)
@@ -1378,16 +1549,21 @@ class DownloadPickerActivity : Activity() {
                             put("cover", e.cover)
                             put("publishedAt", e.publishedAt)
                             put("charge", e.charge)
+                            if (e.owner.isNotBlank()) put("owner", e.owner)
                         })
                     }
                     put("episodes", eps)
                 })
             }
+            item.season?.let { writeSeason("season", it) }
+            item.partSeason?.let {
+                if (it == item.season) put("sameParts", true) else writeSeason("partSeason", it)
+            }
         }.toString()
 
         private fun parseVideoItem(raw: String): VideoItem {
             val o = JSONObject(raw)
-            val season = o.optJSONObject("season")?.let { s ->
+            fun readSeason(key: String) = o.optJSONObject(key)?.let { s ->
                 val epsArr = s.optJSONArray("episodes")
                 val eps = if (epsArr == null) emptyList() else (0 until epsArr.length()).map { i ->
                     val e = epsArr.getJSONObject(i)
@@ -1396,7 +1572,7 @@ class DownloadPickerActivity : Activity() {
                         title = e.optString("title"), duration = e.optInt("duration"),
                         cover = e.optString("cover"),
                         publishedAt = e.optLong("publishedAt", 0L),
-                        charge = e.optBoolean("charge")
+                        charge = e.optBoolean("charge"), owner = e.optString("owner")
                     )
                 }
                 UgcSeason(
@@ -1404,7 +1580,9 @@ class DownloadPickerActivity : Activity() {
                     episodes = eps, isMultiPage = s.optBoolean("isMultiPage")
                 )
             }
+            val season = readSeason("season")
             return VideoItem(
+                partSeason = if (o.optBoolean("sameParts")) season else readSeason("partSeason"),
                 bvid = o.optString("bvid"), title = o.optString("title"), owner = o.optString("owner"),
                 cover = o.optString("cover"), views = o.optLong("views"), duration = o.optInt("duration"),
                 description = o.optString("description"), publishedAt = o.optLong("publishedAt"),

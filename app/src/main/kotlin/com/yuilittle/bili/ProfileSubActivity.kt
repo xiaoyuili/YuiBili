@@ -283,8 +283,7 @@ class ProfileSubActivity : Activity() {
             MODE_HISTORY -> renderHistory()
             MODE_FAVORITES -> loadFavorites()
             MODE_DOWNLOADS -> renderDownloads()
-            MODE_SPONSOR -> renderSponsor()
-            else -> renderAbout()
+            else -> ProfileInfo(this, listBox, embedded = false, animateRowIn = ::animateRowIn).render(mode == MODE_SPONSOR)
         }
     }
 
@@ -1713,389 +1712,6 @@ class ProfileSubActivity : Activity() {
     }
 
     // ═══════════════════════════════════════════════════════════════
-    // 3. 赞助开发（简洁现代扫码卡片，无啰嗦文案）
-    // ═══════════════════════════════════════════════════════════════
-
-    private fun renderSponsor() {
-        listBox.removeAllViews()
-        val qrFrame = FrameLayout(this).apply {
-            background = Ds.card(this@ProfileSubActivity, Color.WHITE, Ds.colors.lineSoft, Ds.Radius.control)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-        }
-        val qrImage = ImageView(this).apply {
-            setImageResource(R.drawable.weixin_sponsor_qr)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            adjustViewBounds = true
-            contentDescription = "微信收款码"
-            isClickable = true
-            isLongClickable = true
-            setOnLongClickListener {
-                downloadSponsorQr()
-                true
-            }
-        }
-        qrFrame.addView(qrImage, FrameLayout.LayoutParams(dp(216), dp(216), Gravity.CENTER))
-
-        val saveBtn = TextView(this).apply {
-            text = "保存收款码"
-            textSize = 14.5f
-            typeface = Ds.body(true)
-            gravity = Gravity.CENTER
-            setTextColor(COLOR_ON_ROSE)
-            background = Ds.pill(this@ProfileSubActivity, COLOR_ROSE)
-            setPadding(dp(28), dp(12), dp(28), dp(12))
-            Ds.bindPressFeedback(this, 0.96f)
-            setOnClickListener { downloadSponsorQr() }
-        }
-
-        if (LayoutMode.isWideScreen(this)) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = Ds.card(this@ProfileSubActivity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
-                setPadding(dp(36), dp(32), dp(36), dp(32))
-            }
-            val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            leftCol.addView(TextView(this).apply {
-                text = "请开发者喝杯咖啡"
-                textSize = 22f
-                typeface = Ds.display(bold = true)
-                setTextColor(COLOR_INK)
-            })
-            leftCol.addView(TextView(this).apply {
-                text = "YuiBili 由个人独立维护，无广告、无商业化。\n您的支持将用于持续优化体验与功能迭代。"
-                textSize = 13.5f
-                typeface = Ds.body()
-                setTextColor(COLOR_MUTED)
-                setLineSpacing(dp(5).toFloat(), 1f)
-                setPadding(0, dp(10), 0, dp(22))
-            })
-            leftCol.addView(saveBtn, LinearLayout.LayoutParams(dp(180), LinearLayout.LayoutParams.WRAP_CONTENT))
-            leftCol.addView(TextView(this).apply {
-                text = "长按右侧微信赞赏码或点击按钮即可保存"
-                textSize = 12f
-                setTextColor(Ds.colors.subtle)
-                setPadding(0, dp(12), 0, 0)
-            })
-            card.addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(32)
-            })
-            card.addView(qrFrame, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
-            listBox.addView(LayoutMode.wrapCenteredForTablet(this, card, maxDp = 760), LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(24) })
-            animateRowIn(card, 0)
-            return
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = Ds.card(this@ProfileSubActivity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
-            setPadding(dp(24), dp(28), dp(24), dp(24))
-        }
-        card.addView(TextView(this).apply {
-            text = "请开发者喝杯咖啡"
-            textSize = 18f
-            typeface = Ds.display(bold = true)
-            setTextColor(COLOR_INK)
-            gravity = Gravity.CENTER
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        card.addView(TextView(this).apply {
-            text = "微信赞赏码"
-            textSize = 12.5f
-            typeface = Ds.body()
-            setTextColor(COLOR_MUTED)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, dp(20))
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        card.addView(qrFrame, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { gravity = Gravity.CENTER_HORIZONTAL })
-        card.addView(TextView(this).apply {
-            text = "长按图片或点击下方按钮保存到相册"
-            textSize = 12f
-            typeface = Ds.body()
-            setTextColor(Ds.colors.subtle)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(16), 0, 0)
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        card.addView(saveBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(18) })
-
-        listBox.addView(card, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(12) })
-        animateRowIn(card, 0)
-    }
-
-    private fun downloadSponsorQr() {
-        val bitmap = try {
-            BitmapFactory.decodeResource(resources, R.drawable.weixin_sponsor_qr)
-        } catch (_: Exception) {
-            null
-        }
-        if (bitmap == null) {
-            Toast.makeText(this, "收款码加载失败", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val name = "YuiBili微信收款码_${System.currentTimeMillis()}.png"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/YuiBili")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                try {
-                    contentResolver.openOutputStream(uri)?.use {
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
-                    }
-                    values.clear()
-                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    contentResolver.update(uri, values, null, null)
-                    Toast.makeText(this, "已保存到相册（Pictures/YuiBili）", Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) {
-                    contentResolver.delete(uri, null, null)
-                    Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
-                }
-            } else {
-                Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestPermissions(
-                    arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
-                    0x51A2
-                )
-                Toast.makeText(this, "请允许存储权限后再次点击保存", Toast.LENGTH_SHORT).show()
-                return
-            }
-            try {
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                    "YuiBili"
-                )
-                if (!dir.exists()) dir.mkdirs()
-                val file = File(dir, name)
-                file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                sendBroadcast(
-                    Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, android.net.Uri.fromFile(file))
-                )
-                Toast.makeText(this, "已保存到相册（Pictures/YuiBili）", Toast.LENGTH_SHORT).show()
-            } catch (_: Exception) {
-                Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    // ═══════════════════════════════════════════════════════════════
-    // 4. 关于软件（克制卡片化信息，点击复制版本，弹窗查看免责说明）
-    // ═══════════════════════════════════════════════════════════════
-
-    private fun renderAbout() {
-        listBox.removeAllViews()
-        val packageInfo = packageManager.getPackageInfo(packageName, 0)
-        val versionName = packageInfo.versionName.orEmpty()
-        @Suppress("DEPRECATION")
-        val versionCode = packageInfo.versionCode
-        val fullVersion = "v$versionName ($versionCode)"
-
-        val hero = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = Ds.card(this@ProfileSubActivity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
-            setPadding(dp(24), dp(28), dp(24), dp(24))
-        }
-        hero.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_logo_round)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "YuiBili"
-            Ds.clipRounded(this, Ds.Radius.card)
-        }, LinearLayout.LayoutParams(dp(72), dp(72)))
-        hero.addView(TextView(this).apply {
-            text = "YuiBili"
-            textSize = 22f
-            typeface = Ds.display(bold = true)
-            setTextColor(COLOR_INK)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, 0)
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        hero.addView(TextView(this).apply {
-            text = "轻量、克制的第三方哔哩哔哩客户端"
-            textSize = 13f
-            typeface = Ds.body()
-            setTextColor(COLOR_MUTED)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, 0)
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        hero.addView(TextView(this).apply {
-            text = fullVersion
-            textSize = 12f
-            typeface = Ds.body(true)
-            setTextColor(COLOR_ROSE)
-            background = Ds.pill(this@ProfileSubActivity, COLOR_ROSE_SOFT)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            includeFontPadding = false
-            Ds.bindPressFeedback(this, 0.95f)
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("YuiBili Version", "YuiBili $fullVersion"))
-                Toast.makeText(this@ProfileSubActivity, "已复制版本信息", Toast.LENGTH_SHORT).show()
-            }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(14) })
-
-        listBox.addView(hero, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
-        animateRowIn(hero, 0)
-
-        val infoCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ds.card(this@ProfileSubActivity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        fun infoRow(label: String, value: String, clickable: Boolean = false, onClick: (() -> Unit)? = null) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), 0, dp(16), 0)
-                if (clickable && onClick != null) {
-                    isClickable = true
-                    isFocusable = true
-                    Ds.bindPressFeedback(this, 0.985f)
-                    setOnClickListener { onClick() }
-                }
-                addView(TextView(this@ProfileSubActivity).apply {
-                    text = label
-                    textSize = 14.5f
-                    typeface = Ds.body(true)
-                    setTextColor(COLOR_INK)
-                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                addView(TextView(this@ProfileSubActivity).apply {
-                    text = value
-                    textSize = 13f
-                    typeface = Ds.body()
-                    setTextColor(COLOR_MUTED)
-                })
-                if (clickable) {
-                    addView(
-                        Ds.chevronRightIcon(this@ProfileSubActivity, Ds.colors.subtle, 1.7f),
-                        LinearLayout.LayoutParams(dp(14), dp(14)).apply { leftMargin = dp(6) }
-                    )
-                }
-            }
-            infoCard.addView(row, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
-            ))
-        }
-        fun infoDivider() {
-            infoCard.addView(
-                View(this).apply { setBackgroundColor(Ds.colors.lineSoft) },
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(this)).apply {
-                    leftMargin = dp(16)
-                    rightMargin = dp(16)
-                }
-            )
-        }
-
-        infoRow("版本", fullVersion, clickable = true) {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("YuiBili Version", "YuiBili $fullVersion"))
-            Toast.makeText(this, "已复制版本信息", Toast.LENGTH_SHORT).show()
-        }
-        infoDivider()
-        infoRow("作者", "xiaoyuili")
-        infoDivider()
-        infoRow("隐私与存储", "凭证仅存本机")
-        infoDivider()
-        infoRow("免责声明", "查看", clickable = true) { showDisclaimerDialog() }
-
-        if (LayoutMode.isWideScreen(this)) {
-            listBox.removeView(hero)
-            val split = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.TOP
-            }
-            split.addView(hero, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f).apply {
-                rightMargin = dp(20)
-            })
-            split.addView(infoCard, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f))
-            listBox.addView(LayoutMode.wrapCenteredForTablet(this, split, maxDp = 820), LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(20) })
-            animateRowIn(split, 0)
-        } else {
-            listBox.addView(infoCard, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) })
-            animateRowIn(infoCard, 1)
-        }
-    }
-
-    private fun showDisclaimerDialog() {
-        val dialog = Dialog(this)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.setCancelable(true)
-        dialog.setCanceledOnTouchOutside(true)
-        dialog.window?.setBackgroundDrawable(ColorDrawable(0x00000000))
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ds.card(this@ProfileSubActivity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.dialog)
-            setPadding(dp(22), dp(22), dp(22), dp(18))
-        }
-        panel.addView(TextView(this).apply {
-            text = "免责声明"
-            textSize = 17f
-            typeface = Ds.display(bold = true)
-            setTextColor(COLOR_INK)
-        })
-        panel.addView(TextView(this).apply {
-            text = "本软件仅供学习与技术交流使用，与哔哩哔哩官方无任何关联或授权。\n\n所有视频内容版权归原作者及哔哩哔哩所有，请遵守相关法律法规。"
-            textSize = 13.5f
-            typeface = Ds.body()
-            setTextColor(COLOR_MUTED)
-            setLineSpacing(dp(4).toFloat(), 1f)
-            setPadding(0, dp(12), 0, 0)
-        })
-        panel.addView(TextView(this).apply {
-            text = "我知道了"
-            textSize = 14f
-            typeface = Ds.body(true)
-            gravity = Gravity.CENTER
-            setTextColor(COLOR_ON_ROSE)
-            background = Ds.pill(this@ProfileSubActivity, COLOR_ROSE)
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-            Ds.bindPressFeedback(this, 0.96f)
-            setOnClickListener { dialog.dismiss() }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(18) })
-        dialog.setContentView(panel)
-        dialog.show()
-        LayoutMode.applyDialogWidth(dialog, this, maxTabletDp = 420)
-    }
-
-    // ═══════════════════════════════════════════════════════════════
     // 共享组件与交互辅助
     // ═══════════════════════════════════════════════════════════════
 
@@ -2790,7 +2406,11 @@ internal object HistoryStore {
         if (media.cid <= 0L) return 0L
         val uid = viewerUid()
         if (uid < 0L) return 0L
-        val entry = visibleEntries(loadAll(context), uid).firstOrNull {
+        return resumePositionMs(loadAll(context), uid, media, durationSec)
+    }
+
+    fun resumePositionMs(entries: List<Entry>, uid: Long, media: HistoryMediaId, durationSec: Int = 0): Long {
+        val entry = visibleEntries(entries, uid).firstOrNull {
             it.video.historyMedia.samePart(media)
         } ?: return 0L
         return historyResumeMs(media.cid, entry.video.watchProgressSec,
@@ -2868,4 +2488,431 @@ private fun formatWatchTime(seconds: Int): String {
     val m = (safe % 3600) / 60
     val s = safe % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
+internal fun profileInfoContent(activity: Activity, sponsor: Boolean): View {
+    val content = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    ProfileInfo(activity, content, embedded = true) { _, _ -> }.render(sponsor)
+    return content
+}
+
+private class ProfileInfo(
+    private val activity: Activity,
+    private val listBox: LinearLayout,
+    private val embedded: Boolean,
+    private val animateRowIn: (View, Int) -> Unit
+) {
+    fun render(sponsor: Boolean) {
+        listBox.removeAllViews()
+        if (sponsor) renderSponsor() else renderAbout()
+    }
+
+    private fun renderSponsor(): Unit = with(activity) {
+        val qrFrame = FrameLayout(this).apply {
+            background = Ds.card(activity, Color.WHITE, Ds.colors.lineSoft, Ds.Radius.control)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val qrImage = ImageView(this).apply {
+            setImageResource(R.drawable.weixin_sponsor_qr)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+            contentDescription = "微信收款码"
+            isClickable = true
+            isLongClickable = true
+            setOnLongClickListener {
+                downloadSponsorQr()
+                true
+            }
+        }
+        val qrSize = dp(if (embedded) 176 else 216)
+        if (embedded) {
+            qrImage.isFocusable = true
+            qrImage.contentDescription = "微信收款码，长按保存到相册"
+            Ds.bindPressFeedback(qrImage)
+        }
+        qrFrame.addView(qrImage, FrameLayout.LayoutParams(qrSize, qrSize, Gravity.CENTER))
+
+        val saveBtn = TextView(this).apply {
+            text = "保存收款码"
+            textSize = 14.5f
+            typeface = Ds.body(true)
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_ON_ROSE)
+            background = Ds.pill(activity, COLOR_ROSE)
+            setPadding(dp(28), dp(12), dp(28), dp(12))
+            Ds.bindPressFeedback(this, 0.96f)
+            if (embedded) {
+                isFocusable = true
+                minimumHeight = dp(Ds.Space.huge)
+            }
+            setOnClickListener { downloadSponsorQr() }
+        }
+
+        if (!embedded && LayoutMode.isWideScreen(this)) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = Ds.card(activity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
+                setPadding(dp(36), dp(32), dp(36), dp(32))
+            }
+            val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            leftCol.addView(TextView(this).apply {
+                text = "请开发者喝杯咖啡"
+                textSize = 22f
+                typeface = Ds.display(bold = true)
+                setTextColor(COLOR_INK)
+            })
+            leftCol.addView(TextView(this).apply {
+                text = "YuiBili 由个人独立维护，无广告、无商业化。\n您的支持将用于持续优化体验与功能迭代。"
+                textSize = 13.5f
+                typeface = Ds.body()
+                setTextColor(COLOR_MUTED)
+                setLineSpacing(dp(5).toFloat(), 1f)
+                setPadding(0, dp(10), 0, dp(22))
+            })
+            leftCol.addView(saveBtn, LinearLayout.LayoutParams(dp(180), LinearLayout.LayoutParams.WRAP_CONTENT))
+            leftCol.addView(TextView(this).apply {
+                text = "长按右侧微信赞赏码或点击按钮即可保存"
+                textSize = 12f
+                setTextColor(Ds.colors.subtle)
+                setPadding(0, dp(12), 0, 0)
+            })
+            card.addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(32)
+            })
+            card.addView(qrFrame, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            listBox.addView(LayoutMode.wrapCenteredForTablet(this, card, maxDp = 760), LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(24) })
+            animateRowIn(card, 0)
+            return@with
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = Ds.card(activity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
+            if (embedded) {
+                val pad = dp(Ds.Space.lg)
+                setPadding(pad, pad, pad, pad)
+            } else setPadding(dp(24), dp(28), dp(24), dp(24))
+        }
+        card.addView(TextView(this).apply {
+            text = "请开发者喝杯咖啡"
+            textSize = 18f
+            typeface = Ds.display(bold = true)
+            setTextColor(COLOR_INK)
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        card.addView(TextView(this).apply {
+            text = "微信赞赏码"
+            textSize = 12.5f
+            typeface = Ds.body()
+            setTextColor(COLOR_MUTED)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(if (embedded) Ds.Space.md else 20))
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        card.addView(qrFrame, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        card.addView(TextView(this).apply {
+            text = "长按图片或点击下方按钮保存到相册"
+            textSize = 12f
+            typeface = Ds.body()
+            setTextColor(Ds.colors.subtle)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, 0)
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        card.addView(saveBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(if (embedded) Ds.Space.sm else 18) })
+
+        listBox.addView(card, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { if (!embedded) topMargin = dp(12) })
+        animateRowIn(card, 0)
+    }
+
+    private fun downloadSponsorQr(): Unit = with(activity) {
+        val bitmap = try {
+            BitmapFactory.decodeResource(resources, R.drawable.weixin_sponsor_qr)
+        } catch (_: Exception) {
+            null
+        }
+        if (bitmap == null) {
+            Toast.makeText(this, "收款码加载失败", Toast.LENGTH_SHORT).show()
+            return@with
+        }
+        val name = "YuiBili微信收款码_${System.currentTimeMillis()}.png"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/YuiBili")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                try {
+                    contentResolver.openOutputStream(uri)?.use {
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                    Toast.makeText(this, "已保存到相册（Pictures/YuiBili）", Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {
+                    contentResolver.delete(uri, null, null)
+                    Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                    0x51A2
+                )
+                Toast.makeText(this, "请允许存储权限后再次点击保存", Toast.LENGTH_SHORT).show()
+                return@with
+            }
+            try {
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    "YuiBili"
+                )
+                if (!dir.exists()) dir.mkdirs()
+                val file = File(dir, name)
+                file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                sendBroadcast(
+                    Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, android.net.Uri.fromFile(file))
+                )
+                Toast.makeText(this, "已保存到相册（Pictures/YuiBili）", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // 4. 关于软件（克制卡片化信息，点击复制版本，弹窗查看免责说明）
+    // ═══════════════════════════════════════════════════════════════
+
+    private fun renderAbout(): Unit = with(activity) {
+        val packageInfo = packageManager.getPackageInfo(packageName, 0)
+        val versionName = packageInfo.versionName.orEmpty()
+        @Suppress("DEPRECATION")
+        val versionCode = packageInfo.versionCode
+        val fullVersion = "v$versionName ($versionCode)"
+
+        fun copyVersion() {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("YuiBili Version", "YuiBili $fullVersion"))
+            Toast.makeText(activity, "已复制版本信息", Toast.LENGTH_SHORT).show()
+        }
+
+        val hero = LinearLayout(this).apply {
+            orientation = if (embedded) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = if (embedded) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+            background = Ds.card(activity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
+            if (embedded) {
+                val pad = dp(Ds.Space.lg)
+                setPadding(pad, pad, pad, pad)
+            } else setPadding(dp(24), dp(28), dp(24), dp(24))
+        }
+        val logoSize = dp(if (embedded) 52 else 72)
+        hero.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_logo_round)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "YuiBili"
+            Ds.clipRounded(this, Ds.Radius.card)
+        }, LinearLayout.LayoutParams(logoSize, logoSize))
+        val details = if (embedded) LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            hero.addView(this, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(Ds.Space.md)
+            })
+        } else hero
+        details.addView(TextView(this).apply {
+            text = "YuiBili"
+            textSize = if (embedded) 18f else 22f
+            typeface = Ds.display(bold = true)
+            setTextColor(COLOR_INK)
+            if (!embedded) {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(14), 0, 0)
+            }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        details.addView(TextView(this).apply {
+            text = "轻量、克制的第三方哔哩哔哩客户端"
+            textSize = 13f
+            typeface = Ds.body()
+            setTextColor(COLOR_MUTED)
+            if (!embedded) gravity = Gravity.CENTER
+            setPadding(0, dp(if (embedded) Ds.Space.xs else 6), 0, 0)
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        details.addView(TextView(this).apply {
+            text = fullVersion
+            textSize = 12f
+            typeface = Ds.body(true)
+            setTextColor(COLOR_ROSE)
+            background = Ds.pill(activity, COLOR_ROSE_SOFT)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            includeFontPadding = false
+            Ds.bindPressFeedback(this, 0.95f)
+            if (embedded) {
+                isFocusable = true
+                contentDescription = "复制版本信息 $fullVersion"
+            }
+            setOnClickListener { copyVersion() }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(if (embedded) Ds.Space.sm else 14) })
+
+        listBox.addView(hero, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { if (!embedded) topMargin = dp(8) })
+        animateRowIn(hero, 0)
+
+        val infoCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ds.card(activity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.card)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        fun infoRow(label: String, value: String, clickable: Boolean = false, onClick: (() -> Unit)? = null) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), 0, dp(16), 0)
+                if (embedded) minimumHeight = dp(Ds.Space.huge)
+                if (clickable && onClick != null) {
+                    isClickable = true
+                    isFocusable = true
+                    Ds.bindPressFeedback(this, 0.985f)
+                    setOnClickListener { onClick() }
+                }
+                addView(TextView(activity).apply {
+                    text = label
+                    textSize = 14.5f
+                    typeface = Ds.body(true)
+                    setTextColor(COLOR_INK)
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(TextView(activity).apply {
+                    text = value
+                    textSize = 13f
+                    typeface = Ds.body()
+                    setTextColor(COLOR_MUTED)
+                    if (embedded) {
+                        gravity = Gravity.END
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f)
+                    }
+                })
+                if (clickable) {
+                    addView(
+                        Ds.chevronRightIcon(activity, Ds.colors.subtle, 1.7f),
+                        LinearLayout.LayoutParams(dp(14), dp(14)).apply { leftMargin = dp(6) }
+                    )
+                }
+            }
+            infoCard.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, if (embedded) LinearLayout.LayoutParams.WRAP_CONTENT else dp(52)
+            ))
+        }
+        fun infoDivider() {
+            infoCard.addView(
+                View(this).apply { setBackgroundColor(Ds.colors.lineSoft) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(this)).apply {
+                    leftMargin = dp(16)
+                    rightMargin = dp(16)
+                }
+            )
+        }
+
+        infoRow("版本", fullVersion, clickable = true) { copyVersion() }
+        infoDivider()
+        infoRow("作者", "xiaoyuili")
+        infoDivider()
+        infoRow("隐私与存储", "凭证仅存本机")
+        infoDivider()
+        infoRow("免责声明", "查看", clickable = true) { showDisclaimerDialog() }
+
+        if (!embedded && LayoutMode.isWideScreen(this)) {
+            listBox.removeView(hero)
+            val split = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+            }
+            split.addView(hero, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f).apply {
+                rightMargin = dp(20)
+            })
+            split.addView(infoCard, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f))
+            listBox.addView(LayoutMode.wrapCenteredForTablet(this, split, maxDp = 820), LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(20) })
+            animateRowIn(split, 0)
+        } else {
+            listBox.addView(infoCard, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) })
+            animateRowIn(infoCard, 1)
+        }
+    }
+
+    private fun showDisclaimerDialog(): Unit = with(activity) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setCancelable(true)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(0x00000000))
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ds.card(activity, COLOR_CARD, Ds.colors.lineSoft, Ds.Radius.dialog)
+            setPadding(dp(22), dp(22), dp(22), dp(18))
+        }
+        panel.addView(TextView(this).apply {
+            text = "免责声明"
+            textSize = 17f
+            typeface = Ds.display(bold = true)
+            setTextColor(COLOR_INK)
+        })
+        panel.addView(TextView(this).apply {
+            text = "本软件仅供学习与技术交流使用，与哔哩哔哩官方无任何关联或授权。\n\n所有视频内容版权归原作者及哔哩哔哩所有，请遵守相关法律法规。"
+            textSize = 13.5f
+            typeface = Ds.body()
+            setTextColor(COLOR_MUTED)
+            setLineSpacing(dp(4).toFloat(), 1f)
+            setPadding(0, dp(12), 0, 0)
+        })
+        panel.addView(TextView(this).apply {
+            text = "我知道了"
+            textSize = 14f
+            typeface = Ds.body(true)
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_ON_ROSE)
+            background = Ds.pill(activity, COLOR_ROSE)
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            Ds.bindPressFeedback(this, 0.96f)
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(18) })
+        dialog.setContentView(panel)
+        dialog.show()
+        LayoutMode.applyDialogWidth(dialog, this, maxTabletDp = 420)
+    }
 }

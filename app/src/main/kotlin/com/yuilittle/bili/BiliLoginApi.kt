@@ -97,8 +97,7 @@ object BiliLoginApi {
     private fun postForm(
         url: String,
         fields: Map<String, String>,
-        cookie: String = "",
-        callback: (JSONObject?, String?) -> Unit
+        callback: (JSONObject?, String) -> Unit
     ) {
         val body = FormBody.Builder().apply {
             fields.forEach { (k, v) -> add(k, v) }
@@ -109,28 +108,65 @@ object BiliLoginApi {
             .header("User-Agent", LOGIN_UA)
             .header("Referer", REFERER)
             .header("Origin", "https://www.bilibili.com")
-            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
             .build()
         client.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                callback(null, e.message ?: "网络错误")
-            }
+            override fun onFailure(call: Call, e: IOException) = callback(null, "")
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { res ->
-                    try {
-                        val text = res.body?.string().orEmpty()
-                        if (text.isBlank()) {
-                            callback(null, "网络错误（HTTP ${res.code}）")
-                        } else {
-                            callback(JSONObject(text), null)
-                        }
-                    } catch (error: Exception) {
-                        callback(null, error.message ?: "网络错误")
-                    }
+                    val root = runCatching { JSONObject(res.body?.string().orEmpty()) }.getOrNull()
+                    val session = okhttp3.Cookie.parseAll(request.url, res.headers)
+                        .filter { it.name in SESSION_NAMES && it.value.isNotBlank() }
+                        .joinToString("; ") { "${it.name}=${it.value}" }
+                    callback(root, session)
                 }
             }
         })
+    }
+
+    internal class Challenge(val gt: String, val challenge: String, val token: String)
+
+    internal fun requestChallenge(done: (Challenge?) -> Unit) {
+        getJson("https://passport.bilibili.com/x/passport-login/captcha?source=main_web") { root, _ ->
+            val data = root?.optJSONObject("data")
+            val gee = data?.optJSONObject("geetest")
+            val gt = gee?.optString("gt").orEmpty()
+            val challenge = gee?.optString("challenge").orEmpty()
+            val token = data?.optString("token").orEmpty()
+            done(if (root?.optInt("code", -1) == 0 && gt.isNotBlank() && challenge.isNotBlank() && token.isNotBlank())
+                Challenge(gt, challenge, token) else null)
+        }
+    }
+
+    internal fun sendSms(phone: String, token: String, challenge: String, validate: String, seccode: String,
+                        done: (String?, String) -> Unit) {
+        postForm("https://passport.bilibili.com/x/passport-login/web/sms/send", mapOf(
+            "source" to "main_web", "cid" to "86", "tel" to phone, "token" to token,
+            "challenge" to challenge, "validate" to validate, "seccode" to seccode
+        )) { root, _ ->
+            val key = root?.takeIf { it.optInt("code", -1) == 0 }?.optJSONObject("data")?.optString("captcha_key")
+            done(key?.takeIf { it.isNotBlank() }, when (root?.optInt("code")) {
+                86203, 1003 -> "发送次数过多，请稍后再试"
+                1002 -> "请检查手机号"
+                2400, 2406 -> "图形验证已失效，请重新验证"
+                else -> "短信发送失败，请重试或使用扫码登录"
+            })
+        }
+    }
+
+    internal fun loginSms(phone: String, key: String, code: String, done: (String?, String) -> Unit) {
+        postForm("https://passport.bilibili.com/x/passport-login/web/login/sms", mapOf(
+            "source" to "main_web", "cid" to "86", "tel" to phone, "captcha_key" to key,
+            "code" to code, "keep" to "true"
+        )) { root, session ->
+            val success = root?.optInt("code", -1) == 0 && root.optJSONObject("data")?.optInt("status", -1) == 0
+            done(session.takeIf { success && BiliSessionStore.isLoggedIn(it) }, when (root?.optInt("code")) {
+                1006 -> "验证码错误，请重新输入"
+                1007 -> "验证码已过期，请重新获取"
+                0 -> "未完成账号验证，请改用扫码登录"
+                else -> "登录失败，请稍后重试"
+            })
+        }
     }
 
     // ── QR code login ──────────────────────────────────────────────

@@ -196,6 +196,157 @@ internal object DownloadUiShared {
         }
     }
 
+    fun tabletTile(
+        context: Context, first: DownloadManager.Task, group: List<DownloadManager.Task>?,
+        coverHeight: () -> Int, selecting: Boolean, selected: Boolean, click: () -> Unit, options: () -> Unit
+    ): View {
+        val c = Ds.colors
+        val tile = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isSelected = selected
+            isFocusable = true
+            background = Ds.card(context, if (selected) c.accentSoft else c.surface,
+                if (selected) c.accent else c.line, Ds.Radius.card, dp(1))
+            setPadding(dp(2), dp(2), dp(2), dp(6))
+            Ds.bindPressFeedback(this, 0.98f)
+            setOnClickListener { click() }
+            if (!selecting) setOnLongClickListener { options(); true }
+        }
+        val stack = object : FrameLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(coverHeight(), MeasureSpec.EXACTLY))
+            }
+        }
+        tile.addView(stack, LinearLayout.LayoutParams(-1, -2))
+        val second = group?.getOrNull(1)
+        val reveal = context.dp(7)
+        if (second != null) {
+            val back = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(c.cover)
+                imageAlpha = 145
+                Ds.clipRounded(this, Ds.Radius.chip)
+            }
+            loadCoverUrl(back, second.coverUrl.ifBlank { first.groupCoverUrl }, second.coverPath)
+            stack.addView(back, FrameLayout.LayoutParams(-1, -1).apply {
+                marginStart = context.dp(12)
+                marginEnd = context.dp(12)
+                bottomMargin = context.dp(12)
+            })
+        }
+        val cover = FrameLayout(context).apply {
+            setBackgroundColor(c.cover)
+            Ds.clipRounded(this, Ds.Radius.control)
+        }
+        if (second != null) {
+            stack.addView(View(context).apply {
+                background = Ds.card(context, c.surface, null, Ds.Radius.control)
+            }, FrameLayout.LayoutParams(-1, -1).apply { topMargin = reveal })
+        }
+        stack.addView(cover, FrameLayout.LayoutParams(-1, -1).apply {
+            if (second != null) topMargin = reveal + context.dp(1)
+        })
+        val image = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        cover.addView(image, FrameLayout.LayoutParams(-1, -1))
+        val url = if (group != null) first.groupCoverUrl.ifBlank { first.coverUrl } else first.coverUrl
+        if (first.coverPath.isNotBlank() && File(first.coverPath).exists()) {
+            CoverLoader.loadLocal(image, first.coverPath, context.dp(400)) { target ->
+                if (url.isNotBlank()) CoverLoader.load(target, url + "@800w_450h.webp")
+            }
+        } else if (url.isNotBlank()) CoverLoader.load(image, url + "@800w_450h.webp")
+        val audio = first.type == DownloadManager.TYPE_AUDIO
+        if (group == null && first.episodeNo > 0 && groupKind(first.groupId) == GroupKind.PARTS) {
+            cover.addView(TextView(context).apply {
+                text = "P${first.episodeNo}"
+                textSize = 12f
+                typeface = Ds.body(true)
+                setTextColor(c.onAccent)
+                background = Ds.card(context, c.scrim, null, Ds.Radius.hairline)
+                setPadding(dp(7), dp(3), dp(7), dp(3))
+            }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+                marginStart = context.dp(6); topMargin = context.dp(6)
+            })
+        }
+        val badge = when {
+            group != null -> "${groupKind(first.groupId).label} · ${group.size}${if (audio) " 首" else ""}"
+            audio && first.durationMs <= 0 -> "音频"
+            first.durationMs > 0 -> formatDurationMs(first.durationMs)
+            else -> ""
+        }
+        if (badge.isNotEmpty()) cover.addView(TextView(context).apply {
+            text = badge
+            textSize = 11f
+            includeFontPadding = false
+            typeface = Ds.body(true)
+            setTextColor(c.onAccent)
+            background = Ds.card(context, c.scrim, null, Ds.Radius.hairline)
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+            marginEnd = context.dp(6); bottomMargin = context.dp(6)
+        })
+        val active = group == null && first.state != DownloadManager.STATE_COMPLETED
+        if (active) cover.addView(MiniProgressBar(context).apply {
+            setProgress(DownloadManager.computeDownloadProgress(first.bytesDone, first.bytesTotal))
+        }, FrameLayout.LayoutParams(-1, context.dp(4), Gravity.BOTTOM))
+        val body = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
+        }
+        tile.addView(body, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(context.dp(4), context.dp(8), context.dp(4), 0)
+        })
+        val info = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+        TextView(context).apply {
+            text = group?.let { first.groupTitle }.orEmpty().ifBlank { first.title }
+                .ifBlank { if (audio) "未命名音频" else "未命名视频" }
+            textSize = 14f
+            includeFontPadding = true
+            typeface = Ds.body(true)
+            setTextColor(c.text)
+            gravity = Gravity.TOP or Gravity.START
+            setLines(2)
+            ellipsize = TextUtils.TruncateAt.END
+        }.also { title ->
+            val metrics = title.paint.fontMetricsInt
+            val twoLines = maxOf(title.lineHeight, metrics.bottom - metrics.top) * 2
+            info.addView(title, LinearLayout.LayoutParams(-1, twoLines + context.dp(2)))
+        }
+        val meta = if (group != null) groupMeta(group) to c.muted else buildTaskStatusMeta(context, first,
+            formatDateTimeMs(first.finishedAt.takeIf { it > 0 } ?: first.createdAt),
+            formatBytes(if (active) first.bytesTotal.takeIf { it > 0 } ?: first.bytesDone else DownloadManager.taskDiskBytes(first)))
+        val status = TextView(context).apply {
+            text = meta.first
+            textSize = 11.5f
+            includeFontPadding = false
+            setTextColor(meta.second)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val footer = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
+        }
+        footer.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+        if (selecting) {
+            val mark = FrameLayout(context).apply {
+                background = if (selected) Ds.card(context, c.accent, null, 5)
+                    else Ds.card(context, Color.TRANSPARENT, c.subtle, 5, dp(1))
+                if (selected) addView(Ds.checkIcon(context, c.onAccent, 1.8f), FrameLayout.LayoutParams(-1, -1))
+            }
+            footer.addView(mark, LinearLayout.LayoutParams(context.dp(17), context.dp(17)).apply {
+                marginStart = context.dp(6)
+                marginEnd = context.dp(2)
+            })
+        }
+        info.addView(footer, LinearLayout.LayoutParams(-1, maxOf(context.dp(19), status.lineHeight + context.dp(2))).apply {
+            topMargin = context.dp(4)
+        })
+        if (active && !selecting) body.addView(buildStateActionView(context, first) { taskAction(context, first) },
+            LinearLayout.LayoutParams(context.dp(48), LinearLayout.LayoutParams.MATCH_PARENT))
+        return tile
+    }
+
     fun buildSingleTaskCardContent(
         context: Context,
         task: DownloadManager.Task,
@@ -281,8 +432,11 @@ internal object DownloadUiShared {
             gravity = Gravity.CENTER_VERTICAL
         }
         infoCol.addView(TextView(context).apply {
-            text = task.title.ifBlank { if (task.type == DownloadManager.TYPE_AUDIO) "未命名音频" else "未命名视频" }
             textSize = 14f
+            val title = task.title.ifBlank { if (task.type == DownloadManager.TYPE_AUDIO) "未命名音频" else "未命名视频" }
+            text = if (groupKind(task.groupId) == GroupKind.PARTS && task.episodeNo > 0) {
+                badgedTitle(context, "P${task.episodeNo}", title, textSize * 0.85f)
+            } else title
             typeface = Ds.body(bold = true)
             setTextColor(c.text)
             maxLines = 2
@@ -314,7 +468,7 @@ internal object DownloadUiShared {
             textSize = 11.5f
             fontFeatureSettings = "tnum"
             setTextColor(statusPair.second)
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
         infoCol.addView(metaView, LinearLayout.LayoutParams(
@@ -368,7 +522,32 @@ internal object DownloadUiShared {
         }
     }
 
-    /** 合集卡片：前方采用图片堆叠效果并在图片居中位置显示已下载（或总）数量，右侧展示标题、日期与总占用。 */
+    enum class GroupKind(val label: String, val itemLabel: String) {
+        PARTS("分集", "分集"), SEASON("合集", "剧集"), FAVORITE("收藏夹", "条目")
+    }
+
+    fun groupKind(id: String): GroupKind = when {
+        id.startsWith("parts-") -> GroupKind.PARTS
+        id.startsWith("fav-") -> GroupKind.FAVORITE
+        else -> GroupKind.SEASON
+    }
+
+    fun groupMeta(tasks: List<DownloadManager.Task>): String {
+        val done = tasks.count { it.state == DownloadManager.STATE_COMPLETED }
+        val size = tasks.sumOf {
+            if (it.state == DownloadManager.STATE_COMPLETED) DownloadManager.taskDiskBytes(it)
+            else it.bytesDone.coerceAtLeast(0L)
+        }
+        val state = when {
+            tasks.any { it.state == DownloadManager.STATE_RUNNING } -> "下载中"
+            tasks.any { it.state == DownloadManager.STATE_QUEUED } -> "等待下载"
+            tasks.any { it.state == DownloadManager.STATE_FAILED } -> "有失败"
+            tasks.any { it.state == DownloadManager.STATE_PAUSED } -> "已暂停"
+            else -> ""
+        }
+        return listOf("已缓存 $done/${tasks.size}", state, formatBytes(size)).filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+
     fun buildSeasonGroupCardContent(
         context: Context,
         groupTasks: List<DownloadManager.Task>,
@@ -381,12 +560,7 @@ internal object DownloadUiShared {
         val c = Ds.colors
         val first = groupTasks.first()
         val title = first.groupTitle.ifBlank { first.title }
-        val completedCount = groupTasks.count { it.state == DownloadManager.STATE_COMPLETED }
-        val totalSize = groupTasks.sumOf {
-            if (it.state == DownloadManager.STATE_COMPLETED) DownloadManager.taskDiskBytes(it)
-            else it.bytesDone.coerceAtLeast(0L)
-        }
-        val latestTime = groupTasks.maxOfOrNull { it.finishedAt.takeIf { f -> f > 0L } ?: it.createdAt } ?: 0L
+        val kind = groupKind(first.groupId)
 
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -430,7 +604,7 @@ internal object DownloadUiShared {
             })
         }
 
-        // 左侧图片堆叠效果 + 居中数量角标
+        // 堆叠封面
         val stackHost = FrameLayout(context)
         val backLayer2 = FrameLayout(context).apply {
             background = Ds.card(context, c.surfaceRaised, c.line, Ds.Radius.chip)
@@ -458,19 +632,6 @@ internal object DownloadUiShared {
         loadCoverUrl(mainImg, first.groupCoverUrl.ifBlank { first.coverUrl }, first.coverPath)
         frontLayer.addView(mainImg, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        // 居中半透明暗色遮罩保证居中数字清晰可辨
-        frontLayer.addView(View(context).apply { setBackgroundColor(0x5A000000) },
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        frontLayer.addView(TextView(context).apply {
-            val shownCount = if (completedCount > 0) completedCount else groupTasks.size
-            text = "$shownCount"
-            textSize = 17f
-            typeface = Ds.display(bold = true)
-            fontFeatureSettings = "tnum"
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setShadowLayer(context.dp(3).toFloat(), 0f, 1f, 0x99000000.toInt())
-        }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
         stackHost.addView(backLayer2, FrameLayout.LayoutParams(context.dp(92), context.dp(56), Gravity.BOTTOM or Gravity.START).apply {
             leftMargin = context.dp(12)
@@ -488,8 +649,8 @@ internal object DownloadUiShared {
             gravity = Gravity.CENTER_VERTICAL
         }
         infoCol.addView(TextView(context).apply {
-            text = buildSeasonTitle(context, title, 14f * context.resources.displayMetrics.scaledDensity)
             textSize = 14f
+            text = badgedTitle(context, kind.label, title, textSize * 0.8f)
             typeface = Ds.body(bold = true)
             setTextColor(c.text)
             maxLines = 2
@@ -497,19 +658,11 @@ internal object DownloadUiShared {
             includeFontPadding = false
             setLineSpacing(context.dp(1).toFloat(), 1f)
         })
-        val isAllDone = completedCount == groupTasks.size
-        val subText = if (isAllDone) {
-            "${formatDateTimeMs(latestTime)} · ${formatBytes(totalSize)}"
-        } else {
-            "下载中 $completedCount/${groupTasks.size} · ${formatBytes(totalSize)}"
-        }
         infoCol.addView(TextView(context).apply {
-            text = subText
-            textSize = 11.5f
+            text = groupMeta(groupTasks)
+            textSize = 12f
             fontFeatureSettings = "tnum"
-            setTextColor(if (isAllDone) c.muted else c.accent)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(c.muted)
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = context.dp(6)
@@ -519,6 +672,30 @@ internal object DownloadUiShared {
         })
         row.addView(Ds.chevronRightIcon(context, c.subtle), LinearLayout.LayoutParams(context.dp(14), context.dp(14)))
         return row
+    }
+
+    private fun showDownloadDialog(dialog: Dialog, root: LinearLayout, menu: Boolean = false) {
+        val context = root.context
+        val bottom = menu && !LayoutMode.isTablet
+        val cap = if (menu) 380 else 408
+        val gap = if (bottom) 32 else 48
+        val width = minOf(LayoutMode.dialogWidthPx(context, cap, gap), context.dp(cap),
+            context.dp((context.resources.configuration.screenWidthDp - gap).coerceAtLeast(1)))
+        dialog.setContentView(android.widget.ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            background = root.background
+            root.background = null
+            Ds.clipRounded(this, Ds.Radius.dialog)
+            addView(root, FrameLayout.LayoutParams(-1, -2))
+        })
+        dialog.window?.apply {
+            setDimAmount(0.32f)
+            setGravity(if (bottom) Gravity.BOTTOM else Gravity.CENTER)
+            if (bottom) attributes = attributes.apply { y = context.dp(16) }
+            setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+        dialog.show()
     }
 
     fun showConfirmDeleteDialog(
@@ -572,48 +749,65 @@ internal object DownloadUiShared {
             topMargin = context.dp(12)
         })
 
-        val btnRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
+        val btnRow = LinearLayout(context).apply { isBaselineAligned = false }
         btnRow.addView(TextView(context).apply {
             text = "取消"
-            textSize = 13.5f
-            setTextColor(c.muted)
+            textSize = 15f
+            setTextColor(c.text)
             gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            background = Ds.card(context, c.surfaceRaised, null, Ds.Radius.control)
+            Ds.bindPressFeedback(this)
             setPadding(context.dp(18), context.dp(9), context.dp(18), context.dp(9))
             isClickable = true
             setOnClickListener { dialog.dismiss() }
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         btnRow.addView(TextView(context).apply {
             text = "确认删除"
-            textSize = 13.5f
+            textSize = 15f
             typeface = Ds.body(bold = true)
-            setTextColor(Color.WHITE)
+            setTextColor(c.onAccent)
             gravity = Gravity.CENTER
-            background = Ds.pill(context, c.danger)
-            setPadding(context.dp(20), context.dp(9), context.dp(20), context.dp(9))
+            background = Ds.card(context, c.danger, null, Ds.Radius.control)
+            minimumHeight = dp(48)
             isClickable = true
             Ds.bindPressFeedback(this, 0.95f)
             setOnClickListener {
                 dialog.dismiss()
                 if (hasLibrary) DownloadStoragePermission.withAccess(context, onConfirm) else onConfirm()
             }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            leftMargin = context.dp(6)
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = context.dp(12) })
         root.addView(btnRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = context.dp(18)
         })
 
-        dialog.setContentView(root)
-        LayoutMode.applyDialogWidth(dialog, context, maxTabletDp = 420)
-        dialog.show()
+        showDownloadDialog(dialog, root)
     }
 
-    /** 长按选项底部弹窗（重命名 / 删除）。 */
+    private fun renameIcon(context: Context, tint: Int) = object : View(context) {
+        private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint
+            style = Paint.Style.STROKE
+            strokeWidth = 1.8f
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val outline = Path().apply {
+            moveTo(3f, 21f); lineTo(4f, 16f); lineTo(16f, 4f)
+            quadTo(18f, 2f, 20f, 4f); quadTo(22f, 6f, 20f, 8f)
+            lineTo(8f, 20f); close()
+            moveTo(14f, 6f); lineTo(18f, 10f)
+            moveTo(13f, 21f); lineTo(21f, 21f)
+        }
+        override fun onDraw(canvas: Canvas) {
+            canvas.save()
+            canvas.scale(width / 24f, height / 24f)
+            canvas.drawPath(outline, pen)
+            canvas.restore()
+        }
+    }
+
     fun showEntryLongPressMenu(
         context: Context,
         title: String,
@@ -625,34 +819,42 @@ internal object DownloadUiShared {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dialog.setCanceledOnTouchOutside(true)
-        dialog.window?.attributes?.gravity = Gravity.BOTTOM
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = Ds.card(context, c.surface, c.lineSoft, Ds.Radius.dialog)
-            setPadding(dp(context, 18), dp(context, 16), dp(context, 18), dp(context, 14))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        root.addView(TextView(context).apply {
+        val heading = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        heading.addView(TextView(context).apply {
             text = title
-            textSize = 14f
-            typeface = Ds.body(bold = true)
-            setTextColor(c.muted)
+            textSize = 16f
+            typeface = Ds.display(true)
+            setPadding(dp(10), dp(6), 0, dp(6))
+            setTextColor(c.text)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(context, 10)
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        heading.addView(FrameLayout(context).apply {
+            contentDescription = "关闭"
+            isFocusable = true
+            addView(Ds.closeIcon(context, c.muted), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            Ds.bindPressFeedback(this)
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(context.dp(48), context.dp(48)))
+        root.addView(heading)
+        root.addView(View(context).apply { setBackgroundColor(c.lineSoft) },
+            LinearLayout.LayoutParams(-1, Ds.hairline(context)).apply { setMargins(context.dp(10), context.dp(6), context.dp(10), context.dp(6)) })
 
-        fun actionRow(label: String, textColor: Int, bgFill: Int, action: () -> Unit): LinearLayout {
+        fun actionRow(label: String, textColor: Int, icon: View, action: () -> Unit): LinearLayout {
             return LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(context, 48)
-                background = Ds.card(context, bgFill, null, Ds.Radius.control, 0)
-                setPadding(dp(context, 14), dp(context, 6), dp(context, 14), dp(context, 6))
-                isClickable = true
-                Ds.bindPressFeedback(this, 0.97f)
+                minimumHeight = dp(54)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                isFocusable = true
+                Ds.bindPressFeedback(this, 0.98f)
+                addView(icon, LinearLayout.LayoutParams(dp(21), dp(21)).apply { marginEnd = context.dp(14) })
                 addView(TextView(context).apply {
                     text = label
                     textSize = 14.5f
@@ -666,16 +868,10 @@ internal object DownloadUiShared {
             }
         }
 
-        root.addView(actionRow("重命名", c.text, c.surfaceRaised, onRename),
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(context, 8)
-            })
-        root.addView(actionRow("删除下载文件", c.danger, c.dangerSoft, onDelete),
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(actionRow("重命名", c.text, renameIcon(context, c.muted), onRename))
+        root.addView(actionRow("删除下载文件", c.danger, trashIcon(context, c.danger), onDelete))
 
-        dialog.setContentView(root)
-        dialog.show()
-        LayoutMode.applyDialogWidth(dialog, context, maxTabletDp = 460, phoneMarginDp = 24)
+        showDownloadDialog(dialog, root, menu = true)
     }
 
     /** 重命名输入弹窗（仅改展示标题，不改磁盘文件）。 */
@@ -718,27 +914,27 @@ internal object DownloadUiShared {
             topMargin = dp(context, 14)
         })
 
-        val btnRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
+        val btnRow = LinearLayout(context).apply { isBaselineAligned = false }
         btnRow.addView(TextView(context).apply {
             text = "取消"
-            textSize = 13.5f
-            setTextColor(c.muted)
+            textSize = 15f
+            setTextColor(c.text)
             gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            background = Ds.card(context, c.surfaceRaised, null, Ds.Radius.control)
+            Ds.bindPressFeedback(this)
             setPadding(dp(context, 18), dp(context, 9), dp(context, 18), dp(context, 9))
             isClickable = true
             setOnClickListener { dialog.dismiss() }
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         btnRow.addView(TextView(context).apply {
             text = "保存"
-            textSize = 13.5f
+            textSize = 15f
             typeface = Ds.body(bold = true)
             setTextColor(c.onAccent)
             gravity = Gravity.CENTER
-            background = Ds.pill(context, c.accent)
-            setPadding(dp(context, 20), dp(context, 9), dp(context, 20), dp(context, 9))
+            background = Ds.card(context, c.accent, null, Ds.Radius.control)
+            minimumHeight = dp(48)
             isClickable = true
             Ds.bindPressFeedback(this, 0.95f)
             setOnClickListener {
@@ -750,19 +946,15 @@ internal object DownloadUiShared {
                 dialog.dismiss()
                 onConfirm(next)
             }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            leftMargin = dp(context, 6)
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = context.dp(12) })
         root.addView(btnRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(context, 16)
         })
 
-        dialog.setContentView(root)
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
-        LayoutMode.applyDialogWidth(dialog, context, maxTabletDp = 420)
-        dialog.show()
+        input.requestFocus()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        showDownloadDialog(dialog, root)
     }
 
     private fun buildStateActionView(context: Context, task: DownloadManager.Task, onActionClick: () -> Unit): View {
@@ -820,8 +1012,8 @@ internal object DownloadUiShared {
     private fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density + 0.5f).toInt()
 
-    /** 合集标题前的「合集」小徽标，随标题首行居中。 */
-    private class SeasonBadgeSpan(
+    private class DownloadBadgeSpan(
+        private val label: String,
         private val fillColor: Int,
         private val textColor: Int,
         private val density: Float,
@@ -842,7 +1034,7 @@ internal object DownloadUiShared {
         private val rightGap = 5f * density
         private val radius = 5f * density
         private val rect = RectF()
-        private val badgeWidth: Int = kotlin.math.ceil(textPaint.measureText("合集") + padX * 2f).toInt()
+        private val badgeWidth: Int = kotlin.math.ceil(textPaint.measureText(label) + padX * 2f).toInt()
 
         override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, fm: FontMetricsInt?): Int =
             badgeWidth + kotlin.math.ceil(rightGap).toInt()
@@ -858,17 +1050,16 @@ internal object DownloadUiShared {
             rect.set(x, boxTop, x + badgeWidth, boxTop + boxH)
             canvas.drawRoundRect(rect, radius, radius, bgPaint)
             val baseline = centerY - (textFm.ascent + textFm.descent) / 2f
-            canvas.drawText("合集", rect.centerX(), baseline, textPaint)
+            canvas.drawText(label, rect.centerX(), baseline, textPaint)
         }
     }
 
-    private fun buildSeasonTitle(context: Context, title: String, textSizePx: Float): CharSequence {
+    private fun badgedTitle(context: Context, badge: String, title: String, textSizePx: Float): CharSequence {
         val c = Ds.colors
-        val badge = "\u00A0"
         val span = SpannableStringBuilder()
         span.append(badge)
         span.setSpan(
-            SeasonBadgeSpan(c.accentSoft, c.accent, context.resources.displayMetrics.density, textSizePx),
+            DownloadBadgeSpan(badge, c.accentSoft, c.accent, context.resources.displayMetrics.density, textSizePx),
             0, badge.length,
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
         )

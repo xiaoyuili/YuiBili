@@ -29,12 +29,16 @@ import android.widget.Toast
 class DownloadSeasonActivity : Activity() {
 
     private var groupId: String = ""
+    private val kind get() = DownloadUiShared.groupKind(groupId)
     private var mediaType: Int = DownloadManager.TYPE_VIDEO
     private var sortOrder = DownloadManager.SeasonSortOrder.DEFAULT
 
     private var selectionMode = false
     private val selectedTaskIds = HashSet<Long>()
 
+    private val tablet by lazy { LayoutMode.isTablet }
+    private var columns = 0
+    private var coverHeight = 1
     private lateinit var titleText: TextView
     private lateinit var selectAllBtn: TextView
     private lateinit var manageBtn: TextView
@@ -66,7 +70,7 @@ class DownloadSeasonActivity : Activity() {
         groupId = intent.getStringExtra(EXTRA_GROUP_ID).orEmpty()
         mediaType = intent.getIntExtra(EXTRA_MEDIA_TYPE, DownloadManager.TYPE_VIDEO)
         if (groupId.isBlank()) {
-            Toast.makeText(this, "合集信息缺失", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "分组信息缺失", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
@@ -88,7 +92,21 @@ class DownloadSeasonActivity : Activity() {
     private fun buildUi(): View {
         val c = Ds.colors
         val root = FrameLayout(this).apply { setBackgroundColor(c.bg) }
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val col = if (tablet) object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = MeasureSpec.getSize(widthMeasureSpec).coerceAtMost(dp(860))
+                val gridWidth = available - 2 * dp(20) + dp(12)
+                val scale = resources.configuration.fontScale.coerceIn(1f, 1.25f)
+                val count = (gridWidth / (dp(194) * scale)).toInt().coerceIn(1, 4)
+                coverHeight = ((gridWidth / count - dp(12) - 2 * dp(2)) * 9 / 16).coerceAtLeast(1)
+                if (columns != count) {
+                    columns = count
+                    renderRows()
+                }
+                super.onMeasure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.EXACTLY), heightMeasureSpec)
+            }
+        } else LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
 
         // ── 顶栏 ──
         val topBar = LinearLayout(this).apply {
@@ -98,14 +116,14 @@ class DownloadSeasonActivity : Activity() {
         }
         topBar.addView(Ds.backIcon(this, c.text) { handleBack() }, LinearLayout.LayoutParams(dp(40), dp(40)))
         titleText = TextView(this).apply {
-            text = if (mediaType == DownloadManager.TYPE_AUDIO) "音频合集" else "视频合集"
+            text = (if (mediaType == DownloadManager.TYPE_AUDIO) "音频" else "视频") + kind.label
             textSize = 18f
             typeface = Ds.display(bold = true)
             setTextColor(c.text)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        topBar.addView(titleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        if (!tablet) topBar.addView(titleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             leftMargin = dp(4)
         })
 
@@ -121,7 +139,7 @@ class DownloadSeasonActivity : Activity() {
             Ds.bindPressFeedback(this, 0.94f)
             setOnClickListener { toggleSelectAll() }
         }
-        topBar.addView(selectAllBtn, LinearLayout.LayoutParams(
+        if (!tablet) topBar.addView(selectAllBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             rightMargin = dp(8)
         })
@@ -137,6 +155,79 @@ class DownloadSeasonActivity : Activity() {
             Ds.bindPressFeedback(this, 0.94f)
             setOnClickListener { toggleSelectionMode(!selectionMode) }
         }
+        buildSortChip()
+        if (tablet) {
+            addTabletHeader(col, topBar)
+        } else {
+            addPhoneHeader(col, topBar)
+        }
+        val side = dp(if (tablet) 20 else 14)
+        listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(side, dp(if (tablet) 12 else 6), side, if (tablet) dp(8) else dp(88))
+        }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(listContainer)
+        }
+        col.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(col, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL))
+        addBatchBar(root, col)
+        return root
+    }
+
+    private fun addTabletHeader(col: LinearLayout, topBar: LinearLayout) {
+        val c = Ds.colors
+        topBar.setPadding(dp(10), dp(10), dp(20), dp(10))
+        headerTitle = titleText
+        headerMeta = TextView(this).apply {
+            textSize = 12f
+            setTextColor(c.muted)
+            fontFeatureSettings = "tnum"
+        }
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(headerTitle)
+            addView(headerMeta, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+        }
+        topBar.addView(info, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        val actions = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            addView(sortChip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+            addView(selectAllBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+            addView(manageBtn)
+        }
+        val header = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val width = MeasureSpec.getSize(widthMeasureSpec)
+                val scale = resources.configuration.fontScale.coerceAtLeast(1f)
+                val inline = width >= dp(620) * scale
+                val host = if (inline) topBar else this
+                if (actions.parent !== host) {
+                    (actions.parent as? LinearLayout)?.removeView(actions)
+                    host.addView(actions, LinearLayout.LayoutParams(if (inline) -2 else -1, -2).apply {
+                        marginStart = dp(16)
+                        if (!inline) {
+                            marginEnd = dp(20)
+                            bottomMargin = dp(10)
+                        }
+                    })
+                    headerTitle.maxLines = if (inline) 1 else 2
+                }
+                sortChipText.visibility = if (width < dp(300) * scale) GONE else VISIBLE
+                sortChip.contentDescription = sortChipText.text
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+        header.orientation = LinearLayout.VERTICAL
+        header.addView(topBar)
+        col.addView(header)
+        col.addView(View(this).apply { setBackgroundColor(c.lineSoft) }, LinearLayout.LayoutParams(-1, Ds.hairline(this)))
+    }
+
+    private fun addPhoneHeader(col: LinearLayout, topBar: LinearLayout) {
+        val c = Ds.colors
         topBar.addView(manageBtn)
         col.addView(topBar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -157,14 +248,16 @@ class DownloadSeasonActivity : Activity() {
         headerCover = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
         coverHost.addView(headerCover, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        headerCard.addView(coverHost, LinearLayout.LayoutParams(dp(92), dp(58)))
+        val wide = LayoutMode.isWideScreen(this)
+        headerCard.addView(coverHost, if (wide) LinearLayout.LayoutParams(dp(128), dp(76))
+            else LinearLayout.LayoutParams(dp(92), dp(58)))
 
         val headerInfo = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
         }
         headerTitle = TextView(this).apply {
-            textSize = 15f
+            textSize = if (wide) 17f else 15f
             typeface = Ds.display(bold = true)
             setTextColor(c.text)
             maxLines = 2
@@ -195,12 +288,17 @@ class DownloadSeasonActivity : Activity() {
             setPadding(dp(16), dp(10), dp(16), dp(6))
         }
         toolbar.addView(TextView(this).apply {
-            text = "已缓存分集"
+            text = "${kind.itemLabel}列表"
             textSize = 13f
             typeface = Ds.body(bold = true)
             setTextColor(c.muted)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
+        toolbar.addView(sortChip)
+        col.addView(toolbar)
+    }
+
+    private fun buildSortChip() {
         val sortBtn = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -222,38 +320,10 @@ class DownloadSeasonActivity : Activity() {
             setTextColor(sortTint(sortOrder))
         }
         sortBtn.addView(sortChipText)
-        toolbar.addView(sortBtn)
-        col.addView(toolbar)
+    }
 
-        // 列表滚动区
-        listContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(6), dp(14), dp(88))
-        }
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(listContainer)
-        }
-        col.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        val maxW = LayoutMode.centeredMaxWidthPx(this, 860)
-        val colLp = if (LayoutMode.isTablet) {
-            FrameLayout.LayoutParams(
-                maxW,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER_HORIZONTAL
-            )
-        } else {
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        root.addView(col, colLp)
-
-        // 底部批量删除栏
+    private fun addBatchBar(root: FrameLayout, col: LinearLayout) {
+        val c = Ds.colors
         batchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -263,7 +333,7 @@ class DownloadSeasonActivity : Activity() {
             elevation = dp(8).toFloat()
         }
         batchCountText = TextView(this).apply {
-            text = "已选 0 集"
+            text = "已选 0 项"
             textSize = 14f
             typeface = Ds.body(bold = true)
             setTextColor(c.text)
@@ -281,10 +351,8 @@ class DownloadSeasonActivity : Activity() {
             setOnClickListener { confirmDeleteSelected() }
         }
         batchBar.addView(batchDeleteBtn)
-        root.addView(batchBar, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
-
-        return root
+        if (tablet) col.addView(batchBar, LinearLayout.LayoutParams(-1, -2))
+        else root.addView(batchBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
     }
 
     private fun refresh(all: List<DownloadManager.Task> = DownloadManager.snapshot()) {
@@ -299,16 +367,16 @@ class DownloadSeasonActivity : Activity() {
             return
         }
 
-        val first = currentTasks.first()
-        val gTitle = first.groupTitle.ifBlank { first.title }
-        headerTitle.text = gTitle
-        val doneCount = currentTasks.count { it.state == DownloadManager.STATE_COMPLETED }
-        val totalBytes = currentTasks.sumOf {
-            if (it.state == DownloadManager.STATE_COMPLETED) DownloadManager.taskDiskBytes(it)
-            else it.bytesDone.coerceAtLeast(0L)
+        val first = raw.first()
+        headerTitle.text = first.groupTitle.ifBlank { first.title }
+        val meta = DownloadUiShared.groupMeta(raw)
+        if (tablet) {
+            val media = if (mediaType == DownloadManager.TYPE_AUDIO) "音频" else "视频"
+            headerMeta.text = "$media${kind.label} · $meta"
+        } else {
+            headerMeta.text = meta
+            DownloadUiShared.loadCoverUrl(headerCover, first.groupCoverUrl.ifBlank { first.coverUrl }, first.coverPath)
         }
-        headerMeta.text = "共 ${currentTasks.size} 集（已下载 $doneCount 集） · ${DownloadUiShared.formatBytes(totalBytes)}"
-        DownloadUiShared.loadCoverUrl(headerCover, first.groupCoverUrl.ifBlank { first.coverUrl }, first.coverPath)
 
         renderRows()
         updateSelectionChrome()
@@ -317,7 +385,26 @@ class DownloadSeasonActivity : Activity() {
     private fun renderRows() {
         listContainer.removeAllViews()
 
-        val rowHeight = dp(86)
+        if (tablet) {
+            if (columns == 0) return
+            for (start in currentTasks.indices step columns) {
+                val row = LinearLayout(this).apply { isBaselineAligned = false }
+                repeat(columns) { column ->
+                    val task = currentTasks.getOrNull(start + column)
+                    val tile = if (task == null) View(this) else DownloadUiShared.tabletTile(
+                        this, task, null, { coverHeight }, selectionMode, task.id in selectedTaskIds,
+                        click = { if (selectionMode) toggleTaskSelected(task.id) else openTask(task) },
+                        options = { showTaskOptions(task) }
+                    )
+                    row.addView(tile, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                        if (column > 0) marginStart = dp(12)
+                    })
+                }
+                listContainer.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+            }
+            return
+        }
+        val rowHeight = LinearLayout.LayoutParams.WRAP_CONTENT
 
         for (task in currentTasks) {
             val isSelected = task.id in selectedTaskIds
@@ -359,7 +446,7 @@ class DownloadSeasonActivity : Activity() {
             onRename = {
                 DownloadUiShared.showRenameDialog(
                     context = this,
-                    dialogTitle = "重命名分集",
+                    dialogTitle = "重命名${kind.itemLabel}",
                     currentName = task.title
                 ) { nextName ->
                     DownloadManager.rename(task.id, nextName)
@@ -402,7 +489,7 @@ class DownloadSeasonActivity : Activity() {
             val allSelected = currentTasks.isNotEmpty() && count == currentTasks.size
             selectAllBtn.text = if (allSelected) "取消全选" else "全选"
             batchBar.visibility = View.VISIBLE
-            batchCountText.text = "已选 $count 集"
+            batchCountText.text = "已选 $count 项"
             batchDeleteBtn.alpha = if (count > 0) 1f else 0.45f
             batchDeleteBtn.isEnabled = count > 0
         } else {
@@ -417,7 +504,7 @@ class DownloadSeasonActivity : Activity() {
     private fun confirmDeleteSingle(task: DownloadManager.Task) {
         DownloadUiShared.showConfirmDeleteDialog(
             this,
-            "确认删除分集",
+            "确认删除${kind.itemLabel}",
             "确定要删除「${task.title}」的下载文件吗？删除后无法恢复。",
             listOf(task.id)
         ) {
@@ -432,13 +519,13 @@ class DownloadSeasonActivity : Activity() {
         DownloadUiShared.showConfirmDeleteDialog(
             this,
             "确认批量删除",
-            "确定要删除所选 ${ids.size} 集的下载文件吗？删除后无法恢复。",
+            "确定要删除所选 ${ids.size} 项的下载文件吗？删除后无法恢复。",
             ids
         ) {
             DownloadManager.deleteMany(ids)
             selectedTaskIds.clear()
             selectionMode = false
-            Toast.makeText(this, "已删除 ${ids.size} 集", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已删除 ${ids.size} 项", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -461,7 +548,7 @@ class DownloadSeasonActivity : Activity() {
             setPadding(dp(18), dp(18), dp(18), dp(14))
         }
         root.addView(TextView(this).apply {
-            text = "分集排序"
+            text = "${kind.itemLabel}排序"
             textSize = 16f
             typeface = Ds.display(bold = true)
             setTextColor(c.text)

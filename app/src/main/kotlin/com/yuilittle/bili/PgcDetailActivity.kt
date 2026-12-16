@@ -220,7 +220,7 @@ class PgcDetailActivity : Activity() {
     private lateinit var playerSkipHint: TextView
     private val hideSkipHint = Runnable { if (::playerSkipHint.isInitialized) playerSkipHint.visibility = View.GONE }
     private var speedPopup: PopupWindow? = null
-    private var introPlayMode: TextView? = null
+    private var introPlayMode: EpisodeModeButton? = null
     private var drawerPlayMode: PlayModeIconView? = null
     private var drawerPlayModeButton: View? = null
     private var drawerModePopup: PopupWindow? = null
@@ -245,8 +245,8 @@ class PgcDetailActivity : Activity() {
     private var controlsVisible = true
     private var controlsAnimating = false
     private var controlsHideRunnable: Runnable? = null
-    private val speeds = floatArrayOf(0.5f, 1.0f, 1.25f, 1.5f, 2.0f)
-    private var speedIndex = 1
+    private lateinit var speeds: FloatArray
+    private var speedIndex = -1
     private var isSeeking = false
     private var seekWasPlaying = false
     private var normalSpeed = 1.0f
@@ -387,7 +387,10 @@ class PgcDetailActivity : Activity() {
         resumeSegmentIndex = savedInstanceState?.getInt(STATE_SEGMENT_INDEX) ?: 0
         userWantsPlayback = savedInstanceState?.getBoolean(STATE_PLAY_WHEN_READY, true) ?: true
         restoreEndedState = savedInstanceState?.getBoolean(STATE_PLAY_ENDED) ?: false
-        speedIndex = savedInstanceState?.getInt(STATE_SPEED_INDEX)?.coerceIn(speeds.indices) ?: 1
+        val playbackSpeeds = PlaybackSpeeds.load(this)
+        speeds = playbackSpeeds.values
+        speedIndex = savedInstanceState?.getInt(STATE_SPEED_INDEX, -1)
+            ?.takeIf { it in speeds.indices } ?: playbackSpeeds.defaultIndex
         onlinePlayMode = savedOnlinePlayMode(qualityPrefs)
         requestedQuality = loadQualityPreference()
         if (seasonId <= 0L) { finish(); return }
@@ -648,7 +651,7 @@ class PgcDetailActivity : Activity() {
             text = "${speeds[speedIndex]}x"; textSize = 11f
             setTextColor(Color.WHITE); typeface = Ds.body(bold = true)
             fontFeatureSettings = "tnum"
-            maxLines = 1
+            setSingleLine()
             includeFontPadding = false
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(4))
@@ -1087,8 +1090,7 @@ class PgcDetailActivity : Activity() {
     private fun setOnlinePlayMode(mode: DownloadManager.LocalPlayMode) {
         onlinePlayMode = mode
         qualityPrefs.edit().putString("online_queue_mode", mode.name).apply()
-        introPlayMode?.text = mode.label()
-        introPlayMode?.contentDescription = "合集播放模式：${mode.label()}"
+        introPlayMode?.update(mode)
         drawerPlayMode?.update(mode, Color.WHITE)
         drawerPlayModeButton?.contentDescription = "播放模式：${mode.label()}"
     }
@@ -2402,26 +2404,14 @@ class PgcDetailActivity : Activity() {
 
         val section = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(14), 0, dp(4))
+            setPadding(0, dp(4), 0, dp(4))
         }
-        infoContent.addView(section, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(8)
-        })
-
-        // 顶部细分割线，视觉上把“简介与操作”与“合集/选集”自然区隔开
-        section.addView(View(this).apply { setBackgroundColor(COLOR_BORDER) },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(this)).apply {
-                bottomMargin = dp(12)
-            })
-
-        // ── 头部行：合集标题（左） + 集数进度 / 全部入口（右）──
+        infoContent.addView(section, LinearLayout.LayoutParams(-1, -2))
+        section.addView(View(this).apply { setBackgroundColor(Ds.colors.lineSoft) },
+            LinearLayout.LayoutParams(-1, Ds.hairline(this)))
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            // 按基线对齐：标题 14sp、计数/全部 12sp、chip 带内边距，
-            // 用 CENTER_VERTICAL 会按盒子中心对齐导致基线错开，必须走基线对齐。
-            isBaselineAligned = true
-            setPadding(0, 0, 0, dp(10))
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
             isClickable = true
             Ds.bindPressFeedback(this, 0.98f)
             setOnClickListener { showSeasonSheet(season, episodes, currentIndex) }
@@ -2435,32 +2425,9 @@ class PgcDetailActivity : Activity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
             includeFontPadding = false
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        introPlayMode = seasonModeChip(this, { onlinePlayMode }, ::setOnlinePlayMode)
-        header.addView(introPlayMode)
-        if (currentIndex >= 0) {
-            header.addView(TextView(this).apply {
-                text = "${currentIndex + 1}/${episodes.size}"
-                textSize = 12f
-                typeface = Ds.body(bold = true)
-                fontFeatureSettings = "tnum"
-                includeFontPadding = false
-                gravity = Gravity.CENTER_VERTICAL
-                setTextColor(COLOR_ROSE)
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(8)
-            })
+        introPlayMode = header.addEpisodeActions(currentIndex, episodes.size, { onlinePlayMode }, ::setOnlinePlayMode) {
+            showSeasonSheet(season, episodes, currentIndex)
         }
-        header.addView(TextView(this).apply {
-            text = if (currentIndex >= 0) "· 全部 ›" else "共 ${episodes.size} 集 ›"
-            textSize = 12f
-            fontFeatureSettings = "tnum"
-            includeFontPadding = false
-            gravity = Gravity.CENTER_VERTICAL
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(4), 0, 0, 0)
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         section.addView(header, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
