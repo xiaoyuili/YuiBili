@@ -42,8 +42,11 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
 
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val glyphBounds = RectF()
+    private val glyphCanvas = Canvas()
+    private val fontMetrics = Paint.FontMetrics()
 
     private var settings = DanmakuSettingsStore.Snapshot()
+    private val filter = DanmakuFilter()
     private var isFullscreenMode = false
 
     // 当前活动分段数据（已按 progressMs 升序）
@@ -132,8 +135,7 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
             }
             currentMediaMs += advanceMs
 
-            stepSimulation(currentMediaMs)
-            invalidate()
+            if (stepSimulation(currentMediaMs)) invalidate()
             if (playing && settings.enabled && isAttachedToWindow) {
                 scheduleFrame()
             }
@@ -141,6 +143,7 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
     }
 
     init {
+        configureFilter(settings)
         isClickable = false
         isFocusable = false
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -152,10 +155,18 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
         invalidate()
     }
 
+    private fun configureFilter(s: DanmakuSettingsStore.Snapshot) {
+        filter.configure(s.hideDuplicates, s.blockedWords)
+    }
+
     fun applySettings(next: DanmakuSettingsStore.Snapshot) {
         val prev = settings
         settings = next
+        val filterChanged = prev.hideDuplicates != next.hideDuplicates ||
+            prev.blockedWords != next.blockedWords
+        if (filterChanged) configureFilter(next)
         if (!next.enabled) {
+            filter.clearHistory()
             clearActiveDanmaku()
             stopFrameLoop()
             visibility = GONE
@@ -165,13 +176,28 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
 
         val mediaMs = currentMediaMs
 
-        // 类型 / 彩色屏蔽变化：立刻从屏幕上剔除被屏蔽项，其他弹幕保持不变
-        if (prev.blockScroll != next.blockScroll ||
+        if (filterChanged || prev.blockScroll != next.blockScroll ||
             prev.blockTop != next.blockTop ||
             prev.blockBottom != next.blockBottom ||
             prev.blockColor != next.blockColor
         ) {
             pruneBlockedActive(next)
+            if (!prev.hideDuplicates && next.hideDuplicates) {
+                // 按原时间顺序跨轨重放，避免已在屏的弹幕匹配自身。
+                filter.clearHistory()
+                val visible = (activeScroll + activeTop + activeBottom).sortedBy { it.item!!.progressMs }
+                for (d in visible) {
+                    val item = d.item!!
+                    if (filter.isDuplicate(item.text, item.progressMs)) {
+                        activeScroll.remove(d)
+                        activeTop.remove(d)
+                        activeBottom.remove(d)
+                        recycleActive(d)
+                    } else {
+                        filter.record(item.text, item.progressMs)
+                    }
+                }
+            }
         }
 
         val textScaleChanged = abs(prev.textScale - next.textScale) > 0.001f
@@ -221,7 +247,9 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
             if (drift < -1500.0) {
                 clearActiveDanmaku()
                 recentEmittedIds.clear()
+                filter.clearHistory()
                 nextEmitIndex = lowerBound(segmentItems, positionMs.toInt())
+                invalidate()
             }
         }
         setPlaying(isPlaying)
@@ -249,6 +277,7 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
         lastFrameNanos = 0L
         clearActiveDanmaku()
         recentEmittedIds.clear()
+        filter.clearHistory()
         rateWindowSec = -1L
         rateWindowEmitted = 0
         if (segmentItems.isNotEmpty()) {
@@ -267,6 +296,7 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
         syncTargetUptimeMs = 0L
         lastFrameNanos = 0L
         recentEmittedIds.clear()
+        filter.clearHistory()
         rateWindowSec = -1L
         rateWindowEmitted = 0
         clearActiveDanmaku()
@@ -346,24 +376,28 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
         Choreographer.getInstance().removeFrameCallback(frameCallback)
     }
 
-    private fun stepSimulation(mediaMs: Double) {
+    private fun stepSimulation(mediaMs: Double): Boolean {
         val viewW = width
         val viewH = height
-        if (viewW <= 0 || viewH <= 0) return
+        if (viewW <= 0 || viewH <= 0) return false
 
         layoutActiveForViewport()
         val before = activeScroll.size + activeTop.size + activeBottom.size
         sweepExpired(activeScroll, mediaMs, viewW)
         sweepExpired(activeTop, mediaMs, viewW)
         sweepExpired(activeBottom, mediaMs, viewW)
-        if (viewportScale < 1f && before != activeScroll.size + activeTop.size + activeBottom.size) {
+        val expired = before != activeScroll.size + activeTop.size + activeBottom.size
+        val needsDraw = expired || activeScroll.isNotEmpty()
+        if (viewportScale < 1f && expired) {
             layoutActiveForViewport(checkCrowding = true)
         }
 
         val list = segmentItems
-        if (list.isEmpty() || nextEmitIndex >= list.size) return
-
         val mediaMsLong = mediaMs.toLong()
+        if (nextEmitIndex >= list.size || list[nextEmitIndex].progressMs > mediaMsLong) return needsDraw
+        if (mediaMsLong - list[nextEmitIndex].progressMs > LATE_WINDOW_MS) {
+            nextEmitIndex = lowerBound(list, (mediaMsLong - LATE_WINDOW_MS).toInt())
+        }
         val secBucket = mediaMsLong / 1000L
         if (secBucket != rateWindowSec) {
             rateWindowSec = secBucket
@@ -376,23 +410,24 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
         while (nextEmitIndex < list.size) {
             val item = list[nextEmitIndex]
             if (item.progressMs > mediaMsLong) break
-            nextEmitIndex++
-
-            if (mediaMsLong - item.progressMs > LATE_WINDOW_MS) continue
-            if (isBlockedBySettings(item, settings)) continue
-            if (item.id > 0L && recentEmittedIds.contains(item.id)) continue
-
             val totalActive = activeScroll.size + activeTop.size + activeBottom.size
             if (totalActive >= maxActive || rateWindowEmitted >= maxPerSecond || frameEmitted >= MAX_EMIT_PER_FRAME) {
-                continue
+                nextEmitIndex = if (mediaMsLong >= Int.MAX_VALUE) list.size else lowerBound(list, mediaMsLong.toInt() + 1)
+                break
             }
+            nextEmitIndex++
+            if (isBlockedBySettings(item, settings)) continue
+            if (item.id > 0L && recentEmittedIds.contains(item.id)) continue
+            if (filter.isDuplicate(item.text, item.progressMs)) continue
 
             if (tryAdmit(item, mediaMs, viewW, viewH)) {
+                filter.record(item.text, item.progressMs)
                 frameEmitted++
                 rateWindowEmitted++
                 if (item.id > 0L) recordEmittedId(item.id)
             }
         }
+        return needsDraw || frameEmitted > 0
     }
 
     private fun tryAdmit(item: DanmakuItem, mediaMs: Double, viewW: Int, viewH: Int): Boolean {
@@ -482,7 +517,8 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
         val strokeW = max(dp(1.8f), textSizePx * 0.13f)
         val pad = ceil(strokeW * 0.8f + dp(1.5f))
         fillPaint.textSize = textSizePx
-        val fm = fillPaint.fontMetrics
+        val fm = fontMetrics
+        fillPaint.getFontMetrics(fm)
         val bmpW = ceil(textWidth + pad * 2f).toInt().coerceAtLeast(1)
         val bmpH = ceil((fm.descent - fm.ascent) + pad * 2f).toInt().coerceAtLeast(1)
         // 超宽异常长弹幕跳过离屏缓存，直接回退实时绘制，防大位图占内存
@@ -493,14 +529,18 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
         } catch (_: OutOfMemoryError) {
             return null
         }
-        val c = Canvas(bmp)
         val baselineY = pad - fm.ascent
         strokePaint.textSize = textSizePx
         strokePaint.strokeWidth = strokeW
         strokePaint.color = if (isDarkColor(rgb)) 0xC8FFFFFF.toInt() else 0xC8000000.toInt()
         fillPaint.color = (0xFF shl 24) or rgb
-        c.drawText(item.text, pad, baselineY, strokePaint)
-        c.drawText(item.text, pad, baselineY, fillPaint)
+        glyphCanvas.setBitmap(bmp)
+        try {
+            glyphCanvas.drawText(item.text, pad, baselineY, strokePaint)
+            glyphCanvas.drawText(item.text, pad, baselineY, fillPaint)
+        } finally {
+            glyphCanvas.setBitmap(null)
+        }
 
         val bytes = bmp.allocationByteCount
         val glyph = CachedGlyph(bmp, baselineY, pad, textSizePx, bytes)
@@ -828,7 +868,7 @@ internal class DanmakuOverlayView(context: Context) : View(context) {
             DanmakuItem.MODE_SCROLL_ALT_3,
             DanmakuItem.MODE_SCROLL_REVERSE -> s.blockScroll
             else -> true
-        }
+        } || filter.blocks(item.text)
     }
 
     private fun clearActiveDanmaku() {

@@ -142,6 +142,15 @@ class HistoryResumeTest {
         assertEquals(HistoryPlaybackStart(41_000L, true), historyPlaybackStart(null, false, null, false, 41_000L))
     }
 
+    @Test fun anyOnlineEntryResumesItsExactPartFromLocalHistory() {
+        val entry = local(progress = 34L)
+        assertEquals(34_000L, HistoryStore.resumePositionMs(listOf(entry), uid, p2))
+        assertEquals(0L, HistoryStore.resumePositionMs(listOf(entry), uid, p1))
+        assertEquals(0L, HistoryStore.resumePositionMs(listOf(entry.copy(viewerUid = 8L)), uid, p2))
+        assertEquals(0L, HistoryStore.resumePositionMs(listOf(entry.copy(video = entry.video.copy(watchProgressSec = -1L))), uid, p2))
+        assertEquals(0L, HistoryStore.resumePositionMs(listOf(entry.copy(video = entry.video.copy(watchProgressSec = 90L))), uid, p2, 90))
+    }
+
     @Test fun localHistoryAppearsBeforeCloudReportsItAndRemainsOnAnEmptyCloudPage() {
         val recent = local(p1, at = 1_010L)
         assertEquals(listOf(recent.video), HistoryStore.mergeRows(emptyList(), listOf(recent), uid).map { it.video })

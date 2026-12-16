@@ -269,6 +269,9 @@ class VideoDetailActivity : Activity() {
     private lateinit var tabCommentIndicator: View
     private lateinit var infoPager: HorizontalPagerView
     private lateinit var introScroll: ScrollView
+    private lateinit var introLayer: FrameLayout
+    private var creatorOverlay: CreatorCards? = null
+    private var expandedCreatorBvid: String? = null
     private lateinit var commentScroll: CommentListView
     private var restoredComments: Bundle? = null
     private var currentDetail: VideoItem? = null
@@ -301,6 +304,7 @@ class VideoDetailActivity : Activity() {
     private var playRetryCount = 0
     private var playbackGeneration = 0
     private var pendingResumePositionMs = 0L
+    private var resumeFromLocalHistory = false
     private var initialHistoryMedia: HistoryMediaId? = null
     private var lastHistorySample: Pair<HistoryMediaId, Long>? = null
     private var lastHistoryWriteAtMs = 0L
@@ -314,6 +318,15 @@ class VideoDetailActivity : Activity() {
     private var resumeSegmentIndex = 0
     private var restoreEndedState = false
     private var retryScheduled = false
+    private val recoveryPolicy = PlaybackRecoveryPolicy()
+    private val playUrlTimeout = Runnable {
+        if (playbackStopped || playbackRequest == null) return@Runnable
+        playbackGeneration++
+        playbackRequest?.cancel()
+        playbackRequest = null
+        retryScheduled = false
+        showError("获取播放地址超时，点这里重试")
+    }
     private var stallRetries = 0
     private val stallMonitor = PlaybackStallMonitor(STALL_TIMEOUT_MS)
     private val playbackDiagnostics by lazy { PlaybackDiagnostics(this, "ugc") }
@@ -327,10 +340,13 @@ class VideoDetailActivity : Activity() {
                 stallMonitor.observe(now, playerGlobalBufferedPosition(player))
                 val remaining = stallMonitor.remainingMs(now)
                 if (remaining > 0L) { handler.postDelayed(stallWatchdog, remaining); return@Runnable }
-                if (stallRetries >= MAX_STALL_RETRIES) {
+                if (stallRetries >= MAX_STALL_RETRIES || !recoveryPolicy.allowRetry(now)) {
                     Log.w("YuiBiliPlayer", "stall watchdog: 已达重试上限，停止重试")
                     playerSpinner.visibility = View.GONE
                     retryScheduled = true
+                    rememberPlaybackPosition()
+                    playbackGeneration++
+                    stopPlayerSource()
                     showError("加载超时，点这里重试")
                     return@Runnable
                 }
@@ -388,6 +404,7 @@ class VideoDetailActivity : Activity() {
         currentAid = savedInstanceState?.getLong(EXTRA_AID) ?: intent.getLongExtra(EXTRA_AID, 0L)
         currentCid = savedInstanceState?.getLong(EXTRA_CID) ?: intent.getLongExtra(EXTRA_CID, 0L)
         resumeSegmentIndex = savedInstanceState?.getInt(STATE_SEGMENT_INDEX) ?: 0
+        expandedCreatorBvid = savedInstanceState?.getString("expanded_creator_bvid")
         userWantsPlayback = savedInstanceState?.getBoolean(STATE_PLAY_WHEN_READY, true) ?: true
         restoreEndedState = savedInstanceState?.getBoolean(STATE_PLAY_ENDED) ?: false
         speedIndex = savedInstanceState?.getInt(STATE_SPEED_INDEX)?.coerceIn(speeds.indices) ?: 1
@@ -414,8 +431,14 @@ class VideoDetailActivity : Activity() {
             currentAid = entry.aid
             currentCid = entry.cid
         }
+        resumeFromLocalHistory = savedPosition == null && savedInstanceState == null && !isLocalMode && favoritePlayback == null &&
+            intent.getLongExtra(EXTRA_HISTORY_POSITION_MS, 0L) == 0L
+        val historyPosition = if (resumeFromLocalHistory) {
+            val cid = currentCid.takeIf { it > 0L }
+            if (cid != null) HistoryStore.resumePositionMs(this, HistoryMediaId(currentBvid, currentAid, cid)) else 0L
+        } else intent.getLongExtra(EXTRA_HISTORY_POSITION_MS, 0L)
         val start = historyPlaybackStart(savedPosition, savedInstanceState?.getBoolean(STATE_HISTORY_PENDING) == true,
-            favoritePlayback?.startPositionMs, isLocalMode, intent.getLongExtra(EXTRA_HISTORY_POSITION_MS, 0L))
+            favoritePlayback?.startPositionMs, isLocalMode, historyPosition)
         pendingResumePositionMs = start.positionMs
         if (start.validateHistory) initialHistoryMedia = HistoryMediaId(currentBvid, currentAid, currentCid)
         onlinePlayMode = savedOnlinePlayMode(qualityPrefs)
@@ -668,6 +691,7 @@ class VideoDetailActivity : Activity() {
 
         // Play/Pause
         playPauseBtn = PlayPauseIcon(this).apply {
+            setPlaying(userWantsPlayback)
             isClickable = true
             Ds.bindPressFeedback(this, 0.88f)
             setOnClickListener { togglePlayPause() }
@@ -1986,7 +2010,8 @@ class VideoDetailActivity : Activity() {
             // Tab visuals follow the swipe in real time (fade + text color lerp).
             pageProgressListener = { progress -> syncTabProgress(progress) }
         }
-        infoPager.addView(introScroll, 0)
+        introLayer = FrameLayout(this).apply { addView(introScroll, FrameLayout.LayoutParams(-1, -1)) }
+        infoPager.addView(introLayer, 0)
         infoPager.addView(commentScroll, 1)
         root.addView(infoPager, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -2567,6 +2592,7 @@ class VideoDetailActivity : Activity() {
             return
         }
         localTaskId = targetId
+        recoveryPolicy.reset()
         stallRetries = 0
         pendingResumePositionMs = 0L
         resumeSegmentIndex = 0
@@ -3010,9 +3036,17 @@ class VideoDetailActivity : Activity() {
         val corrected = previousCid > 0L && previousCid != cid || previousBvid.isNotBlank() && previousBvid != currentBvid
         if (corrected) {
             clearPlaybackForMediaChange()
+            if (resumeFromLocalHistory) {
+                pendingResumePositionMs = HistoryStore.resumePositionMs(applicationContext, selected.historyMedia, selected.duration)
+                initialHistoryMedia = selected.historyMedia.takeIf { pendingResumePositionMs > 0L }
+            }
             loadPlayer()
-        } else if (previousCid <= 0L || previousBvid.isBlank()) {
-            loadPlayer()
+        } else {
+            if (resumeFromLocalHistory && pendingResumePositionMs == 0L) {
+                pendingResumePositionMs = HistoryStore.resumePositionMs(applicationContext, selected.historyMedia, selected.duration)
+                initialHistoryMedia = selected.historyMedia.takeIf { pendingResumePositionMs > 0L }
+            }
+            if (previousCid <= 0L || previousBvid.isBlank()) loadPlayer()
         }
         bindDanmakuForCurrentMedia()
         if (currentBvid.isBlank() || currentCid <= 0L) showError("无法获取视频信息，点这里重试")
@@ -3036,8 +3070,16 @@ class VideoDetailActivity : Activity() {
         detailRequest?.cancel()
         detailRequest = null
         currentDetail = null
-        if (!sameVideo) resetComments()
+        clearCreatorOverlay()
+        if (!sameVideo) {
+            expandedCreatorBvid = null
+            resetComments()
+        }
         clearPlaybackForMediaChange()
+        pendingResumePositionMs = if (resumeFromLocalHistory) {
+            HistoryStore.resumePositionMs(this, HistoryMediaId(currentBvid, currentAid, currentCid))
+        } else 0L
+        initialHistoryMedia = HistoryMediaId(currentBvid, currentAid, currentCid).takeIf { pendingResumePositionMs > 0L }
         infoContent.removeAllViews()
         infoContent.addView(infoState)
         startupAtMs = SystemClock.elapsedRealtime()
@@ -3047,6 +3089,7 @@ class VideoDetailActivity : Activity() {
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun clearPlaybackForMediaChange() {
+        recoveryPolicy.reset()
         stallRetries = 0
         isSeeking = false
         gestureSeeking = false
@@ -3105,6 +3148,49 @@ class VideoDetailActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
 
+        clearCreatorOverlay()
+        if (expandedCreatorBvid != currentBvid) expandedCreatorBvid = null
+        val hasCreators = item.creators.size > 1
+        infoContent.setPadding(dp(16), if (hasCreators) 0 else dp(14), dp(16), dp(36))
+        if (hasCreators) {
+            followBtnRef = null
+            val fans = CreatorFans()
+            val preview = CreatorCards(this, item.creators, false, fans) {
+                expandCreators(item, fans, animate = true)
+            }
+            introExpandWrap.addView(preview, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(Ds.Space.md) })
+            if (expandedCreatorBvid == currentBvid) expandCreators(item, fans, animate = false)
+        } else addOwnerRow(item)
+
+        addIntroBody(item)
+    }
+
+    private fun clearCreatorOverlay() {
+        creatorOverlay?.let {
+            introLayer.removeView(it)
+            introScroll.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+        creatorOverlay = null
+    }
+
+    private fun expandCreators(item: VideoItem, fans: CreatorFans, animate: Boolean) {
+        if (creatorOverlay != null) return
+        expandedCreatorBvid = currentBvid
+        val overlay = CreatorCards(this, item.creators, true, fans) {
+            expandedCreatorBvid = null
+            clearCreatorOverlay()
+        }.apply {
+            background = Ds.card(context, Ds.colors.surface, Ds.colors.lineSoft)
+            isClickable = true
+            setPadding(dp(16), 0, dp(16), dp(16))
+        }
+        creatorOverlay = overlay
+        introScroll.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        introLayer.addView(overlay, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        if (animate) MotionTokens.enter(overlay, MotionTokens.isReduced(this), liftPx = -dp(8).toFloat())
+    }
+
+    private fun addOwnerRow(item: VideoItem) {
         val upRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3176,6 +3262,15 @@ class VideoDetailActivity : Activity() {
         introExpandWrap.addView(upRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
+        if (item.ownerMid > 0L) {
+            BiliApi.fetchFans(item.ownerMid) { fans, _ ->
+                if (isFinishing || isDestroyed || currentDetail?.bvid != item.bvid) return@fetchFans
+                fansText.text = formatFans(fans ?: 0L)
+            }
+        } else fansText.text = "粉丝数未知"
+    }
+
+    private fun addIntroBody(item: VideoItem) {
         // ── 2. 标题行：默认单行省略，点击整行平滑展开多行完整标题 + 简介 ──
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3223,14 +3318,11 @@ class VideoDetailActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         // ── 3. 数据行（紧贴标题下方，点击也可展开/收起简介，手势更顺手）──
-        val statsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val counts = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(4))
-            isClickable = true
-            setOnClickListener { toggleIntro() }
+            isBaselineAligned = false
         }
-        statsRow.addView(object : View(this) {
+        counts.addView(object : View(this) {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = COLOR_MUTED; style = Paint.Style.STROKE
                 strokeWidth = dpf(1.3f); strokeCap = Paint.Cap.ROUND
@@ -3242,27 +3334,36 @@ class VideoDetailActivity : Activity() {
                 super.onDraw(canvas)
                 val w = width.toFloat(); val h = height.toFloat()
                 val r = h * 0.36f
-                canvas.drawOval(RectF(w / 2f - r * 1.45f, h / 2f - r, w / 2f + r * 1.45f, h / 2f + r), paint)
+                canvas.drawOval(w / 2f - r * 1.45f, h / 2f - r, w / 2f + r * 1.45f, h / 2f + r, paint)
                 canvas.drawCircle(w / 2f, h / 2f, r * 0.32f, dotPaint)
             }
         }, LinearLayout.LayoutParams(dp(15), dp(10)).apply { gravity = Gravity.CENTER_VERTICAL })
 
-        val viewsText = TextView(this).apply {
-            text = formatViews(item.views)
-            textSize = 12f; setTextColor(COLOR_MUTED)
+        fun countLabel(value: String, description: String) = TextView(this).apply {
+            text = value
+            contentDescription = description
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            includeFontPadding = false
             fontFeatureSettings = "tnum"
-            setPadding(dp(5), 0, dp(10), 0)
+            setPadding(dp(4), 0, dp(10), 0)
         }
-        statsRow.addView(viewsText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        counts.addView(countLabel(formatViews(item.views), "播放量 ${item.views}"))
+        counts.addView(VideoCardUi.DanmakuCountIcon(this, COLOR_MUTED), dp(14), dp(12))
+        val danmakuLabel = if (item.danmakuCount >= 10_000L) {
+            String.format(Locale.CHINA, "%.1f万", item.danmakuCount / 10_000.0)
+        } else item.danmakuCount.toString()
+        counts.addView(countLabel(danmakuLabel, "弹幕 ${item.danmakuCount} 条"))
 
         val dateText = TextView(this).apply {
             text = formatPublish(item.publishedAt)
             textSize = 12f; setTextColor(COLOR_MUTED)
             fontFeatureSettings = "tnum"
         }
-        statsRow.addView(dateText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        val details = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(dateText, LinearLayout.LayoutParams(-2, -2))
+        }
 
         val onlineText = TextView(this).apply {
             text = ""
@@ -3271,9 +3372,24 @@ class VideoDetailActivity : Activity() {
             setPadding(dp(8), 0, 0, 0)
             maxLines = 1
         }
-        statsRow.addView(onlineText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        details.addView(onlineText, LinearLayout.LayoutParams(-2, -2))
+        val statsRow = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                counts.measure(free, free)
+                details.measure(free, free)
+                orientation = if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED &&
+                    counts.measuredWidth + details.measuredWidth > MeasureSpec.getSize(widthMeasureSpec)) VERTICAL else HORIZONTAL
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             gravity = Gravity.CENTER_VERTICAL
-        })
+            isBaselineAligned = false
+            setPadding(0, dp(8), 0, dp(4))
+            addView(counts, LinearLayout.LayoutParams(-2, -2))
+            addView(details, LinearLayout.LayoutParams(-2, -2))
+            setOnClickListener { toggleIntro() }
+        }
         introExpandWrap.addView(statsRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
@@ -3396,15 +3512,6 @@ class VideoDetailActivity : Activity() {
         introDescClip.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0)
 
-        // ── Fans + online (async) ──
-        if (item.ownerMid > 0L) {
-            BiliApi.fetchFans(item.ownerMid) { fans, _ ->
-                if (isFinishing || isDestroyed || currentDetail?.bvid != item.bvid) return@fetchFans
-                fansText.text = formatFans(fans ?: 0L)
-            }
-        } else {
-            fansText.text = "粉丝数未知"
-        }
         if (item.aid > 0L && item.cid > 0L) {
             BiliApi.fetchOnline(item.aid, item.cid) { online, _ ->
                 if (isFinishing || isDestroyed || currentDetail !== item) return@fetchOnline
@@ -4066,6 +4173,7 @@ class VideoDetailActivity : Activity() {
         val generation = beginPlaybackChange()
         bindDanmakuForCurrentMedia()
         lastRequestedQuality = quality
+        handler.postDelayed(playUrlTimeout, 18_000L)
         playbackRequest = BiliPlayUrl.fetchPlayUrlDetailed(
             currentBvid,
             currentCid,
@@ -4075,6 +4183,7 @@ class VideoDetailActivity : Activity() {
         ) { stream, error, permissionDenied ->
             handler.post {
                 if (!canUsePlayback(generation)) return@post
+                handler.removeCallbacks(playUrlTimeout)
                 playbackRequest = null
                 if (session != BiliSessionStore.cookie()) {
                     loadPlayer(quality = effectiveQuality(), bypassCache = true)
@@ -4117,8 +4226,8 @@ class VideoDetailActivity : Activity() {
         if (!switchingLocalTask) rememberPlaybackPosition()
         stopPlayerSource()
         retryScheduled = false
-        playerSpinner.visibility = View.VISIBLE
         playerError.visibility = View.GONE
+        renderLoading(userWantsPlayback)
         return generation
     }
 
@@ -4134,6 +4243,8 @@ class VideoDetailActivity : Activity() {
     }
 
     private fun stopPlayerSource() {
+        handler.removeCallbacks(playUrlTimeout)
+        recoveryPolicy.onBuffering()
         playerHost.keepScreenOn = false
         handler.removeCallbacks(stallWatchdog)
         stallMonitor.reset()
@@ -4221,7 +4332,7 @@ class VideoDetailActivity : Activity() {
                 when (state) {
                     Player.STATE_READY -> {
                         handler.removeCallbacks(stallWatchdog)
-                        stallRetries = 0
+                        recoveryPolicy.onBuffering()
                         playerSpinner.visibility = View.GONE
                         playerError.visibility = View.GONE
                         pendingResumePositionMs = 0L
@@ -4348,8 +4459,8 @@ class VideoDetailActivity : Activity() {
                 setBufferDurationsMs(5_000, 20_000, 250, 500)
                 setTargetBufferBytes(16 * 1024 * 1024)
             } else {
-                setBufferDurationsMs(18_000, 50_000, 1_200, 3_200)
-                setTargetBufferBytes(36 * 1024 * 1024)
+                setBufferDurationsMs(24_000, 50_000, 1_200, 4_000)
+                setTargetBufferBytes(onlineBufferBytes(Runtime.getRuntime().maxMemory()))
                 setBackBuffer(4_000, false)
             }
         }.build()
@@ -4372,6 +4483,8 @@ class VideoDetailActivity : Activity() {
             playerError.visibility != View.VISIBLE && streamSession == BiliSessionStore.cookie() &&
             playbackRequest == null && !retryScheduled
         ) return
+        recoveryPolicy.reset()
+        stallRetries = 0
         playRetryCount = 0
         lastPlaybackError = null
         val effective = effectiveQuality()
@@ -4410,6 +4523,10 @@ class VideoDetailActivity : Activity() {
             return
         }
 
+        if (!recoveryPolicy.allowRetry(SystemClock.elapsedRealtime())) {
+            showError("播放多次中断，请检查网络后点这里重试")
+            return
+        }
         retryScheduled = true
         rememberPlaybackPosition()
         playRetryCount++
@@ -4432,8 +4549,8 @@ class VideoDetailActivity : Activity() {
         val alternateCdn = if (playRetryCount == 1 && transientIo) rotateCdnCandidates(stream).takeIf { it != stream } else null
         when {
             alternateCodec != null -> startExoPlayer(alternateCodec, beginPlaybackChange())
-            playRetryCount == 1 && (transientIo || BiliPlayUrl.isStreamNearExpiry(stream)) &&
-                SystemClock.elapsedRealtime() - streamLoadedAt > 20_000L -> {
+            playRetryCount == 1 && (BiliPlayUrl.isStreamNearExpiry(stream) || transientIo &&
+                (alternateCdn == null || error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)) -> {
                 // 地址可能过期或 403，优先强制刷新最新 PlayUrl
                 loadPlayer(minOf(lastRequestedQuality, effectiveQuality()), bypassCache = true)
             }
@@ -4444,9 +4561,11 @@ class VideoDetailActivity : Activity() {
                 retryScheduled = true
                 val session = BiliSessionStore.cookie()
                 val durlQuality = minOf(lastRequestedQuality, effectiveQuality(), BiliPlayUrl.QUALITY_1080)
+                handler.postDelayed(playUrlTimeout, 18_000L)
                 playbackRequest = BiliPlayUrl.fetchDurlPlayUrl(currentBvid, currentCid, durlQuality, bypassCache = true) { fallback, _ ->
                     handler.post {
                         if (!canUsePlayback(nextGeneration)) return@post
+                        handler.removeCallbacks(playUrlTimeout)
                         playbackRequest = null
                         retryScheduled = false
                         when {
@@ -4623,7 +4742,14 @@ class VideoDetailActivity : Activity() {
             (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
         if (!activityResumed || playerListener == null) return
         playbackDiagnostics.sample(player)
-        if (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady && userWantsPlayback && !isSeeking && !retryScheduled) {
+        if (!player.isPlaying || isSeeking) recoveryPolicy.onBuffering()
+        else if (recoveryPolicy.onPlaying(SystemClock.elapsedRealtime())) {
+            stallRetries = 0
+            playRetryCount = 0
+        }
+        val buffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady && userWantsPlayback && !isSeeking && !retryScheduled
+        renderLoading(buffering)
+        if (buffering) {
             val newlyBuffering = !stallMonitor.started
             stallMonitor.observe(SystemClock.elapsedRealtime(), playerGlobalBufferedPosition(player))
             if (newlyBuffering) handler.postDelayed(stallWatchdog, STALL_TIMEOUT_MS)
@@ -4680,17 +4806,17 @@ class VideoDetailActivity : Activity() {
     // ─────────────────────────────────────────────────
 
     private fun togglePlayPause() {
-        val p = exoPlayer ?: return
-        if (endedState) { replay() }
-        else if (p.playWhenReady) {
-            // isPlaying is false while buffering; playWhenReady reflects whether
-            // playback will resume automatically and is the correct pause toggle.
-            userWantsPlayback = false
-            p.pause()
-        } else {
-            userWantsPlayback = true
-            if (activityResumed) p.play()
-        }
+        if (playerError.visibility == View.VISIBLE) { retryPlayer(); return }
+        if (endedState) { replay(); return }
+        userWantsPlayback = !userWantsPlayback
+        if (playerListener != null) exoPlayer?.playWhenReady = userWantsPlayback && activityResumed
+        renderLoading(userWantsPlayback && (playerListener == null || exoPlayer?.playbackState == Player.STATE_BUFFERING))
+        if (!userWantsPlayback) showControls()
+    }
+
+    private fun renderLoading(loading: Boolean) {
+        playerSpinner.visibility = if (loading) View.VISIBLE else View.GONE
+        playPauseBtn.setPlaying(userWantsPlayback && !endedState && playerError.visibility != View.VISIBLE)
     }
 
     private fun replay() {
@@ -5142,6 +5268,7 @@ class VideoDetailActivity : Activity() {
 
     private fun retryPlayer() {
         rememberPlaybackPosition()
+        recoveryPolicy.reset()
         stallRetries = 0
         playRetryCount = 0
         retryScheduled = false
@@ -5156,7 +5283,9 @@ class VideoDetailActivity : Activity() {
         }
     }
     private fun showError(msg: String) {
-        playerSpinner.visibility = View.GONE; playerError.text = msg; playerError.visibility = View.VISIBLE
+        playerError.text = msg
+        playerError.visibility = View.VISIBLE
+        renderLoading(false)
     }
     private fun dpf(value: Float): Float = value * resources.displayMetrics.density
 
@@ -6130,6 +6259,7 @@ class VideoDetailActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        DanmakuSettingsStore.refreshWords()
         activityResumed = true
         backgroundSwitchLocked = false
         updateBackgroundPlayVisibility()
@@ -6200,6 +6330,7 @@ class VideoDetailActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         if (::commentScroll.isInitialized) outState.putBundle("comments", commentScroll.saveState())
         rememberPlaybackPosition()
+        outState.putString("expanded_creator_bvid", expandedCreatorBvid)
         outState.putString(EXTRA_BVID, currentBvid)
         outState.putLong(EXTRA_AID, currentAid)
         outState.putLong(EXTRA_CID, currentCid)
@@ -6229,6 +6360,7 @@ class VideoDetailActivity : Activity() {
     }
 
     private fun cancelPlaybackRequests() {
+        handler.removeCallbacks(playUrlTimeout)
         playbackGeneration++
         detailGeneration++
         playbackRequest?.cancel()
@@ -6300,7 +6432,7 @@ class VideoDetailActivity : Activity() {
         private const val STATE_SPEED_INDEX = "speed_index"
         private const val STREAM_RESUME_TTL_MS = 5 * 60_000L
         /** 卡在 BUFFERING 多久后强制重试。 */
-        private const val STALL_TIMEOUT_MS = 20_000L
+        private const val STALL_TIMEOUT_MS = 12_000L
         /** 看门狗最多连续重试次数，避免无限重建。 */
         private const val MAX_STALL_RETRIES = 2
         /** Comments longer than this line count collapse cleanly. */

@@ -33,6 +33,16 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         ?.coerceIn(TAB_RECOMMEND, TAB_POPULAR) ?: TAB_RECOMMEND
     private var active = false
     private var headerCollapsed = false
+    private lateinit var phoneTabs: View
+    private val headerInset = if (LayoutMode.isTablet) 0 else dp(HEADER_HEIGHT_DP)
+    private var headerAnimator: android.animation.ValueAnimator? = null
+    private val feedClip = android.graphics.Rect()
+    private val host = object : FrameLayout(context) {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN && event.y < feedClip.top) return false
+            return super.dispatchTouchEvent(event)
+        }
+    }
     private val warmOtherTab = Runnable { if (active) panels[1 - selectedTab]?.warmTabInBackground() }
     private var entrancePlayed = false
 
@@ -72,17 +82,21 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
             })
         } else {
             headerRow = createHeaderRow()
-            val tabsView = createTabs()
+            phoneTabs = createTabs()
             addView(headerRow, LayoutParams(LayoutParams.MATCH_PARENT, dp(HEADER_HEIGHT_DP)).apply {
                 leftMargin = dp(Ds.Space.xs)
                 rightMargin = dp(Ds.Space.xs)
             })
-            addView(tabsView, LayoutParams(LayoutParams.MATCH_PARENT, dp(38)).apply {
+            addView(phoneTabs, LayoutParams(LayoutParams.MATCH_PARENT, headerInset - dp(2)).apply {
                 topMargin = dp(2)
+                // 折叠时只移动顶栏和裁剪边界，列表始终占满剩余高度。
+                bottomMargin = -headerInset
             })
         }
 
-        val host = FrameLayout(context)
+        if (!isTabletLayout) host.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateFeedClip()
+        }
         feedPager = RootPager(context).apply {
             prioritizeHorizontalGestures = true
             setOnPageSelectedListener { idx ->
@@ -118,7 +132,11 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
             if (entrancePlayed) return@post
             entrancePlayed = true
             if (MotionTokens.isReduced(context)) return@post
-            DsSpring.enter(headerRow, 0, liftPx = 8f)
+            if (isTabletLayout) DsSpring.enter(headerRow, 0, liftPx = 8f)
+            else if (!headerCollapsed) {
+                headerRow.alpha = 0f
+                headerRow.animate().alpha(1f).setDuration(MotionTokens.smallMs).start()
+            }
         }
     }
 
@@ -254,47 +272,36 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         return panels[selectedTab]?.scrollToTop() == true
     }
 
+    private fun updateFeedClip() {
+        feedClip.set(0, headerInset + phoneTabs.translationY.toInt(), host.width, host.height)
+        host.clipBounds = feedClip
+    }
+
     private fun setHeaderCollapsed(collapsed: Boolean) {
         // 平板端顶栏包含「推荐 / 热门」主标签，保持常驻不折叠，避免滚动中丢失标签栏
         if (isTabletLayout) return
         if (headerCollapsed == collapsed) return
         headerCollapsed = collapsed
-        val targetHeight = if (collapsed) 0 else dp(HEADER_HEIGHT_DP)
-        val targetAlpha = if (collapsed) 0f else 1f
-        val currentHeight = headerRow.layoutParams.height
-        val reduced = MotionTokens.isReduced(context)
-        (headerRow.getTag(R.id.ds_spring_ty) as? android.animation.ValueAnimator)?.cancel()
+        headerAnimator?.cancel()
         headerRow.animate().cancel()
-        if (reduced) {
-            headerRow.layoutParams = (headerRow.layoutParams as LayoutParams).apply {
-                height = targetHeight
-            }
-            headerRow.alpha = targetAlpha
-            headerRow.visibility = if (collapsed) View.GONE else View.VISIBLE
+        val target = if (collapsed) -headerInset else 0
+        fun move(offset: Int) {
+            headerRow.translationY = offset.toFloat()
+            headerRow.alpha = 1f + offset.toFloat() / headerInset
+            headerRow.visibility = if (offset == -headerInset) View.INVISIBLE else View.VISIBLE
+            phoneTabs.translationY = offset.toFloat()
+            updateFeedClip()
+        }
+        if (MotionTokens.isReduced(context)) {
+            move(target)
             return
         }
-        if (!collapsed) headerRow.visibility = View.VISIBLE
-        val animator = android.animation.ValueAnimator.ofInt(currentHeight, targetHeight).apply {
-            duration = 200L
+        headerAnimator = android.animation.ValueAnimator.ofInt(phoneTabs.translationY.toInt(), target).apply {
+            duration = MotionTokens.smallMs
             interpolator = MotionTokens.easeOut
-            addUpdateListener { anim ->
-                val lp = headerRow.layoutParams as LayoutParams
-                lp.height = anim.animatedValue as Int
-                headerRow.layoutParams = lp
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (headerCollapsed) headerRow.visibility = View.GONE
-                }
-            })
+            addUpdateListener { move(it.animatedValue as Int) }
+            start()
         }
-        headerRow.setTag(R.id.ds_spring_ty, animator)
-        animator.start()
-        headerRow.animate()
-            .alpha(targetAlpha)
-            .setDuration(160L)
-            .setInterpolator(MotionTokens.easeOut)
-            .start()
     }
 
     private fun selectTab(tab: Int, fromPager: Boolean = false) {
@@ -422,7 +429,7 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 verticalSpacing = dp(CARD_SPACING_DP)
                 setPadding(
                     dp(CARD_SHADOW_INSET_DP),
-                    dp(3),
+                    headerInset + dp(3),
                     dp(CARD_SHADOW_INSET_DP),
                     dp(if (isTabletLayout) 28 else 88)
                 )
@@ -446,9 +453,7 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 onPullChanged = { distance, _ -> updateTopSpinner(distance) }
                 onScrollDirection = { dy ->
                     if (selectedTab == tab) {
-                        if (dy > dp(2) && !isAtTop()) {
-                            setHeaderCollapsed(true)
-                        } else if (dy < -dp(6) || isAtTop()) {
+                        if (dy < 0f || isAtTop()) {
                             setHeaderCollapsed(false)
                         }
                     }
@@ -482,7 +487,7 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                             }
                             if (firstVisibleItem == 0 && (getChildAt(0)?.top ?: paddingTop) >= paddingTop - dp(4)) {
                                 setHeaderCollapsed(false)
-                            } else if (isScrollingUp && (firstVisibleItem > 0 || (getChildAt(0)?.top ?: paddingTop) < paddingTop - dp(12))) {
+                            } else if (isScrollingUp && !topScroller.isRunning && (firstVisibleItem > 0 || (getChildAt(0)?.top ?: paddingTop) <= paddingTop - headerInset)) {
                                 setHeaderCollapsed(true)
                             }
                         }
@@ -503,13 +508,13 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 isClickable = false
                 addView(VideoCardUi.createSkeletonLayout(context, this, gridColumns, feedAvailableWidthPx))
             }
-            addView(skeletonGrid, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            addView(skeletonGrid, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply { topMargin = headerInset })
             addView(topSpinner, LayoutParams(dp(36), dp(36), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                topMargin = dp(4)
+                topMargin = headerInset + dp(4)
             })
             addView(notice, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                topMargin = dp(46)
+                topMargin = headerInset + dp(46)
             })
             addView(bottomSpinner, LayoutParams(dp(30), dp(30), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 bottomMargin = dp(92)
@@ -601,11 +606,11 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 snapshotLoaded = true
                 page = if (state.videos.isEmpty()) 0 else state.lastSuccessfulPage
                 lastScannedPage = if (state.videos.isEmpty()) 0 else state.lastScannedPage
-                cachedSnapshotVideos = state.videos
-                cachedSnapshotPage = page
-                cachedSnapshotScannedPage = lastScannedPage
-                if (state.videos.isNotEmpty()) {
-                    // 磁盘快照就绪立即铺首屏（即使稍后触发自动刷新，也先让用户秒看内容、零骨架空白等待）
+                if (refreshPending) {
+                    cachedSnapshotVideos = state.videos
+                    cachedSnapshotPage = page
+                    cachedSnapshotScannedPage = lastScannedPage
+                } else if (state.videos.isNotEmpty()) {
                     showSkeleton(false)
                     adapter.replace(state.videos, animateNew = false)
                     val position = pendingAnchor?.let { anchor ->
@@ -616,11 +621,6 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                     prefetchFirstScreenCovers(state.videos.subList(start, state.videos.size))
                     pendingAnchor?.let { grid.setSelectionFromTop(position, it.offset) }
                     pendingAnchor = null
-                    if (!refreshPending) {
-                        cachedSnapshotVideos = emptyList()
-                        cachedSnapshotPage = 0
-                        cachedSnapshotScannedPage = 0
-                    }
                 }
                 startEntryRefresh()
             }
@@ -803,7 +803,7 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                 val nextCursor = FeedPagingPolicy.scannedCursor(candidatePage, result.endReached, tab == TAB_POPULAR)
                 latestScannedCursor = nextCursor
                 hasLatestScannedCursor = true
-                val additions = adapter.newItems(result.items)
+                val additions = adapter.newItems(result.items, cachedSnapshotVideos)
                 val ready = if (tab == TAB_RECOMMEND) {
                     recommendations.add(additions)
                     bestFallbackItems = selectedRecommendations(allowOlder = true)
@@ -1080,16 +1080,16 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
             if (refreshing) return super.onTouchEvent(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downY = event.y
-                    lastMoveY = event.y
+                    downY = event.rawY
+                    lastMoveY = event.rawY
+                    isScrollingUp = false
                     pullDistance = 0f
                     pulling = false
                     armed = false
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val deltaY = lastMoveY - event.y
-                    lastMoveY = event.y
-                    val distance = (event.y - downY).coerceAtLeast(0f)
+                    val deltaY = lastMoveY - event.rawY
+                    val distance = (event.rawY - downY).coerceAtLeast(0f)
                     if (pulling || (isAtTop() && distance > touchSlop)) {
                         pulling = true
                         parent?.requestDisallowInterceptTouchEvent(true)
@@ -1098,7 +1098,8 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
                         translationY = minOf(pullDistance * PULL_DRAG_RATIO, dp(PULL_MAX_OFFSET).toFloat())
                         onPullChanged?.invoke(translationY, armed)
                         return true
-                    } else if (kotlin.math.abs(deltaY) > dp(2)) {
+                    } else if (kotlin.math.abs(deltaY) >= touchSlop) {
+                        lastMoveY = event.rawY
                         isScrollingUp = deltaY > 0f
                         onScrollDirection?.invoke(deltaY)
                     }
@@ -1167,8 +1168,8 @@ class HomeFeedView(context: Context, refreshOnEntry: Boolean, restoredState: Bun
         fun indexOf(bvid: String?): Int = videos.indexOfFirst { it.bvid == bvid }
         fun snapshot(): List<VideoItem> = videos.toList()
 
-        fun newItems(items: List<VideoItem>): List<VideoItem> {
-            val seen = HashSet<String>(items.size)
+        fun newItems(items: List<VideoItem>, cached: List<VideoItem> = emptyList()): List<VideoItem> {
+            val seen = cached.mapTo(HashSet<String>(items.size + cached.size)) { it.bvid }
             return items.filter { it.bvid !in ids && seen.add(it.bvid) }
         }
 

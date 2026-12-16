@@ -2786,6 +2786,17 @@ internal object HistoryStore {
         return rows.sortedByDescending { it.viewedAtSec }
     }
 
+    fun resumePositionMs(context: Context, media: HistoryMediaId, durationSec: Int = 0): Long {
+        if (media.cid <= 0L) return 0L
+        val uid = viewerUid()
+        if (uid < 0L) return 0L
+        val entry = visibleEntries(loadAll(context), uid).firstOrNull {
+            it.video.historyMedia.samePart(media)
+        } ?: return 0L
+        return historyResumeMs(media.cid, entry.video.watchProgressSec,
+            durationSec.takeIf { it > 0 } ?: entry.video.duration)
+    }
+
     fun forPlayback(context: Context, row: VideoItem): VideoItem {
         val uid = viewerUid()
         return resolveRow(row, visibleEntries(loadAll(context), uid), uid)

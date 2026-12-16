@@ -1,21 +1,21 @@
 package com.yuilittle.bili
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import kotlin.math.roundToInt
 
@@ -277,14 +277,112 @@ internal object DanmakuUi {
         }
     }
 
-    /**
-     * 全屏右侧「弹幕设置」抽屉控制器，视觉结构与合集抽屉（seasonDrawerOverlay）完全对齐：
-     * - 半透明深碳圆角卡片（0xD414161B + 1px 微描边），右侧滑入；
-     * - 顶部标题「弹幕设置」+「恢复默认」+ 关闭键；
-     * - 连续调节滑块：透明度、字号、速度；
-     * - 显示区域四档胶囊：1/4 屏、半屏、3/4 屏、全屏；
-     * - 屏蔽类型四项切换：滚动、顶部、底部、彩色。
-     */
+    private val playerColors get() = Ds.palette(darkMode = true)
+    private enum class DanmakuKind(val label: String) {
+        SCROLL("滚动"), TOP("顶部"), BOTTOM("底部"), COLOR("彩色");
+
+        fun blocked(s: DanmakuSettingsStore.Snapshot) = when (this) {
+            SCROLL -> s.blockScroll
+            TOP -> s.blockTop
+            BOTTOM -> s.blockBottom
+            COLOR -> s.blockColor
+        }
+
+        fun toggle(s: DanmakuSettingsStore.Snapshot) = when (this) {
+            SCROLL -> s.copy(blockScroll = !s.blockScroll)
+            TOP -> s.copy(blockTop = !s.blockTop)
+            BOTTOM -> s.copy(blockBottom = !s.blockBottom)
+            COLOR -> s.copy(blockColor = !s.blockColor)
+        }
+    }
+
+    private class TypeButton(context: Context, private val kind: DanmakuKind, reduced: Boolean) : LinearLayout(context) {
+        private val preview = TypePreview(context, kind, reduced)
+        private val label = TextView(context)
+
+        init {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            isFocusable = true
+            setPadding(0, dp(10), 0, dp(10))
+            addView(preview, LayoutParams(dp(34), dp(26)))
+            addView(label.apply {
+                text = kind.label
+                textSize = 11.5f
+                typeface = Ds.body(true)
+                setPadding(0, dp(4), 0, 0)
+            }, LayoutParams(-2, -2))
+            Ds.bindPressFeedback(this, 0.93f)
+        }
+
+        fun bind(s: DanmakuSettingsStore.Snapshot) {
+            val blocked = kind.blocked(s)
+            preview.blocked = blocked
+            label.setTextColor(if (blocked) playerColors.accent else playerColors.text)
+            contentDescription = kind.label + if (blocked) "弹幕已屏蔽，点击恢复" else "弹幕已显示，点击屏蔽"
+        }
+    }
+
+    private class TypePreview(context: Context, private val kind: DanmakuKind, reduced: Boolean) : View(context) {
+        private val moving = !reduced && !MotionTokens.isReduced(context)
+        private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        var blocked = false
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        override fun onDraw(canvas: Canvas) {
+            val c = playerColors
+            canvas.save()
+            canvas.scale(width / 34f, height / 26f)
+            pen.color = if (blocked) c.subtle else c.text
+            pen.strokeWidth = 1.6f
+            canvas.drawRoundRect(2f, 2.5f, 32f, 23.5f, 4f, 4f, pen)
+            canvas.save()
+            canvas.clipRect(5f, 5f, 29f, 21f)
+            val animate = (kind == DanmakuKind.SCROLL || kind == DanmakuKind.COLOR) &&
+                moving && !blocked && isShown && windowVisibility == VISIBLE
+            val shift = if (animate) (drawingTime % 2400L) / 150f else 0f
+            pen.strokeWidth = 2.2f
+            for (row in 0..2) {
+                if (kind == DanmakuKind.TOP && row != 0) continue
+                if (kind == DanmakuKind.BOTTOM && row != 2) continue
+                pen.color = when {
+                    blocked -> c.subtle
+                    kind != DanmakuKind.COLOR -> c.text
+                    row == 0 -> c.accent
+                    row == 1 -> c.cold
+                    else -> c.warning
+                }
+                val y = 8f + row * 5f
+                if (kind != DanmakuKind.SCROLL && row != 1) {
+                    canvas.drawLine(10f, y, 24f, y, pen)
+                    continue
+                }
+                val start = 6f + row * 5f - shift
+                for (i in -1..2) {
+                    val x = start + i * 16f
+                    canvas.drawLine(x, y, x + 9f, y, pen)
+                }
+            }
+            canvas.restore()
+            if (blocked) {
+                pen.strokeWidth = 5f
+                pen.color = c.surfaceRaised
+                canvas.drawLine(5f, 1.5f, 29f, 24.5f, pen)
+                pen.strokeWidth = 2.4f
+                pen.color = c.accent
+                canvas.drawLine(5f, 1.5f, 29f, 24.5f, pen)
+            }
+            canvas.restore()
+            if (animate) postInvalidateDelayed(32L)
+        }
+    }
+
     class FullscreenSettingsDrawer(
         private val context: Context,
         private val reducedMotion: Boolean,
@@ -299,16 +397,19 @@ internal object DanmakuUi {
         private lateinit var sizeSlider: CompactSliderRow
         private lateinit var speedSlider: CompactSliderRow
         private val areaChips = ArrayList<Pair<Float, TextView>>()
-        private lateinit var blockScrollChip: TextView
-        private lateinit var blockTopChip: TextView
-        private lateinit var blockBottomChip: TextView
-        private lateinit var blockColorChip: TextView
+        private val typeButtons = mutableListOf<TypeButton>()
+        private val duplicates = Switch(context)
+        private val wordCount = TextView(context)
+        private val onWordsChanged: (DanmakuSettingsStore.Snapshot) -> Unit = {
+            updateWordCount(it.blockedWords.size)
+        }
 
         val opened: Boolean get() = isOpen
 
         private fun dp(v: Int): Int = Ds.dp(context, v).toInt()
 
         init {
+            val c = playerColors
             overlay = FrameLayout(context).apply {
                 setBackgroundColor(0x1F000000)
                 visibility = View.GONE
@@ -318,36 +419,31 @@ internal object DanmakuUi {
 
             panel = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = Ds.plate(
-                    0xD814161B.toInt(),
-                    0x2EFFFFFF,
-                    Ds.hairline(context),
-                    Ds.dp(context, 18)
-                )
+                background = Ds.card(context, c.surface, c.line, Ds.Radius.dialog).apply { alpha = 242 }
                 isClickable = true
-                Ds.clipRounded(this, 18)
+                Ds.clipRounded(this, Ds.Radius.dialog)
             }
 
             // 顶部栏
             val header = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(11), dp(10), dp(11))
+                setPadding(dp(16), dp(4), dp(4), dp(4))
             }
             header.addView(TextView(context).apply {
                 text = "弹幕设置"
-                textSize = 13.5f
+                textSize = 16f
                 typeface = Ds.display(bold = true)
-                setTextColor(Color.WHITE)
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
-            header.addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
+                setTextColor(c.text)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
             header.addView(TextView(context).apply {
                 text = "恢复默认"
                 textSize = 11.5f
                 typeface = Ds.body(bold = true)
-                setTextColor(ACCENT_LIGHT_ON_DARK)
+                setTextColor(c.accent)
+                gravity = Gravity.CENTER
+                minimumHeight = dp(48)
+                isFocusable = true
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 isClickable = true
                 Ds.bindPressFeedback(this, 0.92f)
@@ -358,15 +454,18 @@ internal object DanmakuUi {
             }, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { rightMargin = dp(4) })
-            header.addView(Ds.closeIcon(context, 0xB3FFFFFF.toInt(), 1.7f).apply {
-                isClickable = true
+            header.addView(FrameLayout(context).apply {
+                contentDescription = "关闭弹幕设置"
+                isFocusable = true
+                addView(Ds.closeIcon(context, c.muted), FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+                Ds.bindPressFeedback(this, 0.92f)
                 setOnClickListener { close() }
-            }, LinearLayout.LayoutParams(dp(28), dp(28)))
+            }, LinearLayout.LayoutParams(dp(48), dp(48)))
 
             panel.addView(header, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ))
-            panel.addView(View(context).apply { setBackgroundColor(0x1FFFFFFF) },
+            panel.addView(View(context).apply { setBackgroundColor(c.line) },
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ds.hairline(context)))
 
             val scroll = ScrollView(context).apply {
@@ -375,7 +474,8 @@ internal object DanmakuUi {
             }
             val body = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(12), dp(16), dp(16))
+                val inset = dp(if (LayoutMode.isTablet) Ds.Space.xl else Ds.Space.lg)
+                setPadding(inset, dp(16), inset, dp(16))
             }
 
             // ── 1. 滑块参数：不透明度 / 字体大小 / 弹幕速度 ──
@@ -441,7 +541,7 @@ internal object DanmakuUi {
                     syncUi(next)
                 }
                 areaChips.add(fraction to chip)
-                areaRow.addView(chip, LinearLayout.LayoutParams(0, dp(32), 1f).apply {
+                areaRow.addView(chip, LinearLayout.LayoutParams(0, -2, 1f).apply {
                     if (idx > 0) leftMargin = dp(6)
                 })
             }
@@ -449,38 +549,62 @@ internal object DanmakuUi {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ))
 
-            // ── 3. 按类型屏蔽 ──
-            body.addView(buildSectionTitle("屏蔽弹幕类型"), LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(14); bottomMargin = dp(8) })
+            body.addView(buildSectionTitle("弹幕类型 · 点击屏蔽"), sectionParams())
+            val types = LinearLayout(context).apply {
+                background = Ds.card(context, c.surfaceRaised, null)
+            }
+            for (kind in DanmakuKind.values()) {
+                val button = TypeButton(context, kind, reducedMotion).apply {
+                    setOnClickListener { syncUi(DanmakuSettingsStore.update { kind.toggle(it) }) }
+                }
+                typeButtons.add(button)
+                types.addView(button, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            body.addView(types)
 
-            val blockRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
+            duplicates.apply {
+                text = "隐藏重复弹幕（10 秒内）"
+                textSize = 13f
+                typeface = Ds.body(true)
+                setTextColor(c.text)
+                minimumHeight = dp(48)
+                switchPadding = dp(8)
+                thumbTintList = ColorStateList.valueOf(c.onAccent)
+                trackTintList = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(c.accent, c.subtle)
+                )
+                Ds.bindPressFeedback(this, 0.98f)
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked != DanmakuSettingsStore.snapshot().hideDuplicates) {
+                        DanmakuSettingsStore.update { it.copy(hideDuplicates = checked) }
+                    }
+                }
             }
-            blockScrollChip = buildOptionChip("滚动") {
-                val next = DanmakuSettingsStore.update { it.copy(blockScroll = !it.blockScroll) }
-                syncUi(next)
-            }
-            blockTopChip = buildOptionChip("顶部") {
-                val next = DanmakuSettingsStore.update { it.copy(blockTop = !it.blockTop) }
-                syncUi(next)
-            }
-            blockBottomChip = buildOptionChip("底部") {
-                val next = DanmakuSettingsStore.update { it.copy(blockBottom = !it.blockBottom) }
-                syncUi(next)
-            }
-            blockColorChip = buildOptionChip("彩色") {
-                val next = DanmakuSettingsStore.update { it.copy(blockColor = !it.blockColor) }
-                syncUi(next)
-            }
-            listOf(blockScrollChip, blockTopChip, blockBottomChip, blockColorChip).forEachIndexed { idx, chip ->
-                blockRow.addView(chip, LinearLayout.LayoutParams(0, dp(32), 1f).apply {
-                    if (idx > 0) leftMargin = dp(6)
+            wordCount.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    DanmakuSettingsStore.addListener(onWordsChanged)
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    DanmakuSettingsStore.removeListener(onWordsChanged)
+                }
+            })
+            body.addView(duplicates, LinearLayout.LayoutParams(-1, -2))
+            body.addView(View(context).apply { setBackgroundColor(c.line) }, -1, Ds.hairline(context))
+            body.addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                addView(buildSectionTitle("屏蔽词"), LinearLayout.LayoutParams(0, -2, 1f))
+                addView(wordCount.apply {
+                    textSize = 12f
+                    typeface = Ds.body()
+                    setTextColor(c.muted)
                 })
-            }
-            body.addView(blockRow, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
+                addView(Ds.chevronRightIcon(context, c.muted), dp(20), dp(20))
+                isFocusable = true
+                Ds.bindPressFeedback(this, 0.98f)
+                setOnClickListener { DanmakuWordDialog.show(context) }
+            })
 
             scroll.addView(body, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
@@ -559,17 +683,27 @@ internal object DanmakuUi {
             areaChips.forEach { (fraction, chip) ->
                 styleChip(chip, active = kotlin.math.abs(s.areaFraction - fraction) < 0.05f)
             }
-            styleChip(blockScrollChip, active = s.blockScroll)
-            styleChip(blockTopChip, active = s.blockTop)
-            styleChip(blockBottomChip, active = s.blockBottom)
-            styleChip(blockColorChip, active = s.blockColor)
+            typeButtons.forEach { it.bind(s) }
+            duplicates.isChecked = s.hideDuplicates
+            updateWordCount(s.blockedWords.size)
+        }
+
+        private fun updateWordCount(count: Int) {
+            if (wordCount.tag == count) return
+            wordCount.tag = count
+            wordCount.text = "$count 个"
+        }
+
+        private fun sectionParams() = LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(18)
+            bottomMargin = dp(8)
         }
 
         private fun buildSectionTitle(title: String): TextView = TextView(context).apply {
             text = title
-            textSize = 11.5f
+            textSize = 13f
             typeface = Ds.body(bold = true)
-            setTextColor(0xA6FFFFFF.toInt())
+            setTextColor(playerColors.text)
         }
 
         private fun buildOptionChip(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
@@ -577,8 +711,8 @@ internal object DanmakuUi {
             textSize = 12f
             typeface = Ds.body(bold = true)
             gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            minimumHeight = dp(if (LayoutMode.isTablet) 48 else 40)
+            isFocusable = true
             includeFontPadding = false
             isClickable = true
             Ds.bindPressFeedback(this, 0.94f)
@@ -586,30 +720,18 @@ internal object DanmakuUi {
         }
 
         private fun styleChip(chip: TextView, active: Boolean) {
-            if (active) {
-                chip.background = Ds.card(
-                    context,
-                    fill = 0x33F27D9E,
-                    border = ACCENT_LIGHT_ON_DARK,
-                    radiusDp = Ds.Radius.chip,
-                    borderPx = Ds.hairline(context)
-                )
-                chip.setTextColor(ACCENT_LIGHT_ON_DARK)
-            } else {
-                chip.background = Ds.card(
-                    context,
-                    fill = 0x16FFFFFF,
-                    border = 0x24FFFFFF,
-                    radiusDp = Ds.Radius.chip,
-                    borderPx = Ds.hairline(context)
-                )
-                chip.setTextColor(0xDCFFFFFF.toInt())
-            }
+            val c = playerColors
+            chip.isSelected = active
+            chip.background = Ds.card(context, if (active) c.accentSoft else c.surfaceRaised,
+                if (active) c.accent else null, Ds.Radius.chip)
+            chip.setTextColor(if (active) c.accent else c.text)
         }
 
         private fun computePanelWidth(): Int {
             val dm = context.resources.displayMetrics
-            return (dm.widthPixels * 0.42f).toInt().coerceIn(dp(276), dp(348))
+            val target = if (LayoutMode.isTablet) (dm.widthPixels * 0.38f).toInt().coerceIn(dp(340), dp(420))
+                else (dm.widthPixels * 0.44f).toInt().coerceIn(dp(288), dp(348))
+            return target.coerceAtMost(dm.widthPixels - dp(24))
         }
     }
 

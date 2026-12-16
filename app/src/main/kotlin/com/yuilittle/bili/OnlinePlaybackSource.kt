@@ -92,7 +92,7 @@ internal object OnlinePlaybackSource {
     private val client = BiliHttp.client.newBuilder()
         .dispatcher(okhttp3.Dispatcher())
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(false)
@@ -106,7 +106,7 @@ internal object OnlinePlaybackSource {
             if (http != null) {
                 return when (http.responseCode) {
                     401, 403, 404, 410, 416 -> C.TIME_UNSET
-                    429 -> parseRetryAfterMs(http) ?: 1500L
+                    429 -> if (info.errorCount <= 1) parseRetryAfterMs(http) ?: 1500L else C.TIME_UNSET
                     in 500..599 -> if (info.errorCount <= 1) 350L else C.TIME_UNSET
                     else -> if (info.errorCount <= 1) 400L else C.TIME_UNSET
                 }

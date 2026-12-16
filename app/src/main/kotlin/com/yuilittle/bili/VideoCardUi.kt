@@ -510,10 +510,10 @@ internal object VideoCardUi {
     }
 
     /** 封面左下角轻量弹幕数小图标。 */
-    private class DanmakuCountIcon(context: Context) : View(context) {
+    class DanmakuCountIcon(context: Context, tint: Int = 0xF5FFFFFF.toInt()) : View(context) {
         private val density = resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xF5FFFFFF.toInt()
+            color = tint
             style = Paint.Style.STROKE
             strokeWidth = 1.1f * density
             strokeCap = Paint.Cap.ROUND

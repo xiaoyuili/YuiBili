@@ -299,6 +299,15 @@ class PgcDetailActivity : Activity() {
     private var resumeSegmentIndex = 0
     private var restoreEndedState = false
     private var retryScheduled = false
+    private val recoveryPolicy = PlaybackRecoveryPolicy()
+    private val playUrlTimeout = Runnable {
+        if (playbackStopped || playbackRequest == null) return@Runnable
+        playbackGeneration++
+        playbackRequest?.cancel()
+        playbackRequest = null
+        retryScheduled = false
+        showError("获取播放地址超时，点这里重试")
+    }
     private var stallRetries = 0
     private val stallMonitor = PlaybackStallMonitor(STALL_TIMEOUT_MS)
     private val playbackDiagnostics by lazy { PlaybackDiagnostics(this, "pgc") }
@@ -312,10 +321,13 @@ class PgcDetailActivity : Activity() {
                 stallMonitor.observe(now, playerGlobalBufferedPosition(player))
                 val remaining = stallMonitor.remainingMs(now)
                 if (remaining > 0L) { handler.postDelayed(stallWatchdog, remaining); return@Runnable }
-                if (stallRetries >= MAX_STALL_RETRIES) {
+                if (stallRetries >= MAX_STALL_RETRIES || !recoveryPolicy.allowRetry(now)) {
                     Log.w("YuiBiliPlayer", "stall watchdog: 已达重试上限，停止重试")
                     playerSpinner.visibility = View.GONE
                     retryScheduled = true
+                    rememberPlaybackPosition()
+                    playbackGeneration++
+                    stopPlayerSource()
                     showError("加载超时，点这里重试")
                     return@Runnable
                 }
@@ -581,6 +593,7 @@ class PgcDetailActivity : Activity() {
 
         // Play/Pause
         playPauseBtn = PlayPauseIcon(this).apply {
+            setPlaying(userWantsPlayback)
             isClickable = true
             Ds.bindPressFeedback(this, 0.88f)
             setOnClickListener { togglePlayPause() }
@@ -2106,6 +2119,7 @@ class PgcDetailActivity : Activity() {
             if (data == null) {
                 infoState.text = "简介加载失败：${error ?: "未知错误"}\n\n点这里重试"
                 infoState.setOnClickListener { loadVideoAndPlayer() }
+                showError("剧集加载失败，点这里重试")
                 return@fetchPgcSeason
             }
             pgcDetail = data
@@ -2119,6 +2133,7 @@ class PgcDetailActivity : Activity() {
                 ?: data.episodes.firstOrNull()
             if (ep == null) {
                 infoState.text = "该季暂无可播放的分集"
+                showError("该季暂无可播放的分集，点这里重试")
                 return@fetchPgcSeason
             }
             if (ep.epId != currentEpId || ep.cid != currentCid) {
@@ -2186,6 +2201,7 @@ class PgcDetailActivity : Activity() {
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun clearPlaybackForMediaChange() {
+        recoveryPolicy.reset()
         stallRetries = 0
         isSeeking = false
         gestureSeeking = false
@@ -2898,10 +2914,12 @@ class PgcDetailActivity : Activity() {
         lastRequestedQuality = quality
         val bvid = currentBvid
         val cid = currentCid
+        handler.postDelayed(playUrlTimeout, 18_000L)
         playbackRequest = BiliPlayUrl.fetchPgcPlayUrl(bvid, cid, quality) { result, error ->
             // fetchPgcPlayUrl 回调在后台线程池，必须切主线程
             handler.post {
                 if (!canUsePlayback(generation)) return@post
+                handler.removeCallbacks(playUrlTimeout)
                 playbackRequest = null
                 if (session != BiliSessionStore.cookie()) {
                     loadPlayer(quality = effectiveQuality(), bypassCache = true)
@@ -2945,8 +2963,8 @@ class PgcDetailActivity : Activity() {
         if (!switchingLocalTask) rememberPlaybackPosition()
         stopPlayerSource()
         retryScheduled = false
-        playerSpinner.visibility = View.VISIBLE
         playerError.visibility = View.GONE
+        renderLoading(userWantsPlayback)
         return generation
     }
 
@@ -2962,6 +2980,8 @@ class PgcDetailActivity : Activity() {
     }
 
     private fun stopPlayerSource() {
+        handler.removeCallbacks(playUrlTimeout)
+        recoveryPolicy.onBuffering()
         playerHost.keepScreenOn = false
         handler.removeCallbacks(stallWatchdog)
         stallMonitor.reset()
@@ -3048,7 +3068,7 @@ class PgcDetailActivity : Activity() {
                 when (state) {
                     Player.STATE_READY -> {
                         handler.removeCallbacks(stallWatchdog)
-                        stallRetries = 0
+                        recoveryPolicy.onBuffering()
                         playerSpinner.visibility = View.GONE
                         playerError.visibility = View.GONE
                         pendingResumePositionMs = 0L
@@ -3154,8 +3174,8 @@ class PgcDetailActivity : Activity() {
     private fun createPlayer(): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder().apply {
             run {
-                setBufferDurationsMs(18_000, 50_000, 1_200, 3_200)
-                setTargetBufferBytes(36 * 1024 * 1024)
+                setBufferDurationsMs(24_000, 50_000, 1_200, 4_000)
+                setTargetBufferBytes(onlineBufferBytes(Runtime.getRuntime().maxMemory()))
                 setBackBuffer(4_000, false)
             }
         }.build()
@@ -3178,6 +3198,8 @@ class PgcDetailActivity : Activity() {
             playerError.visibility != View.VISIBLE && streamSession == BiliSessionStore.cookie() &&
             playbackRequest == null && !retryScheduled
         ) return
+        recoveryPolicy.reset()
+        stallRetries = 0
         playRetryCount = 0
         lastPlaybackError = null
         val effective = effectiveQuality()
@@ -3216,6 +3238,10 @@ class PgcDetailActivity : Activity() {
             return
         }
 
+        if (!recoveryPolicy.allowRetry(SystemClock.elapsedRealtime())) {
+            showError("播放多次中断，请检查网络后点这里重试")
+            return
+        }
         retryScheduled = true
         rememberPlaybackPosition()
         playRetryCount++
@@ -3238,8 +3264,8 @@ class PgcDetailActivity : Activity() {
         val alternateCdn = if (playRetryCount == 1 && transientIo) rotateCdnCandidates(stream).takeIf { it != stream } else null
         when {
             alternateCodec != null -> startExoPlayer(alternateCodec, beginPlaybackChange())
-            playRetryCount == 1 && (transientIo || BiliPlayUrl.isStreamNearExpiry(stream)) &&
-                SystemClock.elapsedRealtime() - streamLoadedAt > 20_000L -> {
+            playRetryCount == 1 && (BiliPlayUrl.isStreamNearExpiry(stream) || transientIo &&
+                (alternateCdn == null || error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)) -> {
                 // 地址可能过期或 403，优先强制刷新最新 PlayUrl
                 loadPlayer(minOf(lastRequestedQuality, effectiveQuality()), bypassCache = true)
             }
@@ -3250,9 +3276,11 @@ class PgcDetailActivity : Activity() {
                 retryScheduled = true
                 val session = BiliSessionStore.cookie()
                 val durlQuality = minOf(lastRequestedQuality, effectiveQuality(), BiliPlayUrl.QUALITY_1080)
+                handler.postDelayed(playUrlTimeout, 18_000L)
                 playbackRequest = BiliPlayUrl.fetchDurlPlayUrl(currentBvid, currentCid, durlQuality, bypassCache = true) { fallback, _ ->
                     handler.post {
                         if (!canUsePlayback(nextGeneration)) return@post
+                        handler.removeCallbacks(playUrlTimeout)
                         playbackRequest = null
                         retryScheduled = false
                         when {
@@ -3423,7 +3451,14 @@ class PgcDetailActivity : Activity() {
             (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
         if (!activityResumed || playerListener == null) return
         playbackDiagnostics.sample(player)
-        if (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady && userWantsPlayback && !isSeeking && !retryScheduled) {
+        if (!player.isPlaying || isSeeking) recoveryPolicy.onBuffering()
+        else if (recoveryPolicy.onPlaying(SystemClock.elapsedRealtime())) {
+            stallRetries = 0
+            playRetryCount = 0
+        }
+        val buffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady && userWantsPlayback && !isSeeking && !retryScheduled
+        renderLoading(buffering)
+        if (buffering) {
             val newlyBuffering = !stallMonitor.started
             stallMonitor.observe(SystemClock.elapsedRealtime(), playerGlobalBufferedPosition(player))
             if (newlyBuffering) handler.postDelayed(stallWatchdog, STALL_TIMEOUT_MS)
@@ -3480,17 +3515,17 @@ class PgcDetailActivity : Activity() {
     // ─────────────────────────────────────────────────
 
     private fun togglePlayPause() {
-        val p = exoPlayer ?: return
-        if (endedState) { replay() }
-        else if (p.playWhenReady) {
-            // isPlaying is false while buffering; playWhenReady reflects whether
-            // playback will resume automatically and is the correct pause toggle.
-            userWantsPlayback = false
-            p.pause()
-        } else {
-            userWantsPlayback = true
-            if (activityResumed) p.play()
-        }
+        if (playerError.visibility == View.VISIBLE) { retryPlayer(); return }
+        if (endedState) { replay(); return }
+        userWantsPlayback = !userWantsPlayback
+        if (playerListener != null) exoPlayer?.playWhenReady = userWantsPlayback && activityResumed
+        renderLoading(userWantsPlayback && (playerListener == null || exoPlayer?.playbackState == Player.STATE_BUFFERING))
+        if (!userWantsPlayback) showControls()
+    }
+
+    private fun renderLoading(loading: Boolean) {
+        playerSpinner.visibility = if (loading) View.VISIBLE else View.GONE
+        playPauseBtn.setPlaying(userWantsPlayback && !endedState && playerError.visibility != View.VISIBLE)
     }
 
     private fun replay() {
@@ -3941,6 +3976,7 @@ class PgcDetailActivity : Activity() {
 
     private fun retryPlayer() {
         rememberPlaybackPosition()
+        recoveryPolicy.reset()
         stallRetries = 0
         playRetryCount = 0
         retryScheduled = false
@@ -3954,7 +3990,9 @@ class PgcDetailActivity : Activity() {
         }
     }
     private fun showError(msg: String) {
-        playerSpinner.visibility = View.GONE; playerError.text = msg; playerError.visibility = View.VISIBLE
+        playerError.text = msg
+        playerError.visibility = View.VISIBLE
+        renderLoading(false)
     }
     private fun dpf(value: Float): Float = value * resources.displayMetrics.density
 
@@ -4925,6 +4963,7 @@ class PgcDetailActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        DanmakuSettingsStore.refreshWords()
         activityResumed = true
         backgroundSwitchLocked = false
         updateBackgroundPlayVisibility()
@@ -5021,6 +5060,7 @@ class PgcDetailActivity : Activity() {
     }
 
     private fun cancelPlaybackRequests() {
+        handler.removeCallbacks(playUrlTimeout)
         playbackGeneration++
         detailGeneration++
         playbackRequest?.cancel()
@@ -5064,7 +5104,7 @@ class PgcDetailActivity : Activity() {
         private const val STATE_SPEED_INDEX = "speed_index"
         private const val STREAM_RESUME_TTL_MS = 5 * 60_000L
         /** 卡在 BUFFERING 多久后强制重试。 */
-        private const val STALL_TIMEOUT_MS = 20_000L
+        private const val STALL_TIMEOUT_MS = 12_000L
         /** 看门狗最多连续重试次数，避免无限重建。 */
         private const val MAX_STALL_RETRIES = 2
         /** Comments longer than this line count collapse cleanly. */

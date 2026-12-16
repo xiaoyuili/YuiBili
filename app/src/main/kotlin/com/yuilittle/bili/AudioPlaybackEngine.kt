@@ -72,19 +72,35 @@ internal class AudioPlaybackEngine(private val context: Context) {
     private var request: BiliRequest? = null
     private var loading = false
 
-    /** BUFFERING 看门狗：超过阈值仍未就绪则重置 loading 并强制重取。 */
-    private val stallWatchdog = Runnable {
-        if (stopped) return@Runnable
-        val state = player.playbackState
-        if (state != Player.STATE_BUFFERING) return@Runnable
-        Log.w("YuiBiliAudio", "stall watchdog: BUFFERING 超过 ${STALL_TIMEOUT_MS}ms，强制重试")
-        loading = false
-        if (isOnline) {
-            loadOnline(currentEpisode, 0L)
-        } else {
-            localQueue.firstOrNull { it.id == currentLocalId }?.let { prepareLocal(it) }
+    private var requestTimeout: Runnable? = null
+    private var stallRetries = 0
+    private val stablePlayback = Runnable { stallRetries = 0 }
+    private val stallWatchdog = Runnable { recoverStall() }
+
+    private fun updateWatchdog() {
+        handler.removeCallbacks(stallWatchdog)
+        if (!stopped && player.playWhenReady && player.playbackState == Player.STATE_BUFFERING) {
+            handler.postDelayed(stallWatchdog, STALL_TIMEOUT_MS)
         }
     }
+
+    private fun recoverStall() {
+        if (stopped || !player.playWhenReady || player.playbackState != Player.STATE_BUFFERING) return
+        if (stallRetries >= MAX_STALL_RETRIES) {
+            player.stop()
+            failLoad("音频缓冲超时，请点击播放重试")
+            return
+        }
+        stallRetries++
+        if (isOnline) {
+            loadOnline(currentEpisode, positionMs(), recovering = true)
+        } else {
+            localQueue.firstOrNull { it.id == currentLocalId }?.let {
+                prepareLocal(it, player.currentMediaItemIndex, positionMs())
+            }
+        }
+    }
+
     private var lastError = ""
     private var stopped = false
 
@@ -127,7 +143,13 @@ internal class AudioPlaybackEngine(private val context: Context) {
             .also { p ->
                 p.addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(playing: Boolean) {
+                        handler.removeCallbacks(stablePlayback)
+                        if (playing) handler.postDelayed(stablePlayback, STABLE_PLAYBACK_MS)
                         notifyIsPlaying(playing)
+                    }
+
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        updateWatchdog()
                     }
 
                     override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -140,20 +162,17 @@ internal class AudioPlaybackEngine(private val context: Context) {
                     }
 
                     override fun onPlaybackStateChanged(state: Int) {
+                        updateWatchdog()
                         when (state) {
                             Player.STATE_READY -> {
                                 loading = false
-                                handler.removeCallbacks(stallWatchdog)
                                 notifySnapshot()
                             }
-                            Player.STATE_BUFFERING -> {
-                                handler.removeCallbacks(stallWatchdog)
-                                handler.postDelayed(stallWatchdog, STALL_TIMEOUT_MS)
-                            }
                             Player.STATE_ENDED -> {
-                                handler.removeCallbacks(stallWatchdog)
+                                loading = false
+                                val gen = generation
                                 notifyPlaybackEnded()
-                                playNext(auto = true)
+                                if (!stopped && gen == generation && p.playWhenReady) playNext(auto = true)
                             }
                         }
                     }
@@ -192,6 +211,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
 
     /** 本地音频入口：按合集/保存列表组队。 */
     fun startLocal(taskId: Long, sortOrderName: String, autoSave: Boolean) {
+        cancelLoad()
         isOnline = false
         onlineLaunch = null
         currentEpisode = null
@@ -201,8 +221,11 @@ internal class AudioPlaybackEngine(private val context: Context) {
         val entry = snap.firstOrNull { it.id == taskId && it.type == DownloadManager.TYPE_AUDIO }
             ?.takeIf { it.playable() }
             ?: run {
-                lastError = "本地音频文件不存在"
-                notifySnapshot()
+                player.stop()
+                player.clearMediaItems()
+                localQueue.clear()
+                currentLocalId = 0L
+                failLoad("本地音频文件不存在")
                 return
             }
         localQueue = ArrayList()
@@ -255,7 +278,9 @@ internal class AudioPlaybackEngine(private val context: Context) {
         else aid > 0L && aid == other.aid
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun prepareLocal(task: DownloadManager.Task) {
+    private fun prepareLocal(task: DownloadManager.Task, resumeIndex: Int? = null, startMs: Long = 0L) {
+        cancelLoad()
+        if (resumeIndex == null) stallRetries = 0
         val metadata = MediaMetadata.Builder()
             .setTitle(task.title.ifBlank { "未命名音频" })
             .setArtist(task.owner)
@@ -266,41 +291,89 @@ internal class AudioPlaybackEngine(private val context: Context) {
         } catch (_: Exception) { emptyList() }
         if (sources.isEmpty()) {
             player.stop()
-            lastError = "本地音频不可用，请检查文件位置和存储权限"
-            loading = false
-            notifySnapshot()
+            player.clearMediaItems()
+            failLoad("本地音频不可用，请检查文件位置和存储权限")
             return
         }
         loading = false
         lastError = ""
-        player.setMediaSources(sources, true)
-        player.playWhenReady = true
+        if (resumeIndex == null) {
+            player.setMediaSources(sources, true)
+            player.playWhenReady = true
+        } else {
+            player.setMediaSources(sources, resumeIndex.coerceIn(sources.indices), startMs)
+        }
+        updateWatchdog()
         player.prepare()
         notifySnapshot()
         return
     }
 
-    private fun loadOnline(episode: UgcEpisode?, startMs: Long) {
+    private fun cancelLoad() {
+        generation++
+        requestTimeout?.let { handler.removeCallbacks(it) }
+        requestTimeout = null
+        request?.cancel()
+        request = null
+        handler.removeCallbacks(stallWatchdog)
+        handler.removeCallbacks(stablePlayback)
+        loading = false
+    }
+
+    private fun failLoad(message: String) {
+        loading = false
+        lastError = message
+        player.pause()
+        notifySnapshot()
+    }
+
+    private fun beginRequest(timeoutError: String): Int {
+        val gen = ++generation
+        val timeout = Runnable {
+            if (!stopped && gen == generation) {
+                cancelLoad()
+                failLoad(timeoutError)
+            }
+        }
+        requestTimeout = timeout
+        handler.postDelayed(timeout, REQUEST_TIMEOUT_MS)
+        return gen
+    }
+
+    private fun finishRequest(gen: Int): Boolean {
+        if (stopped || gen != generation || requestTimeout == null) return false
+        requestTimeout?.let { handler.removeCallbacks(it) }
+        requestTimeout = null
+        request = null
+        return true
+    }
+
+    private fun loadOnline(episode: UgcEpisode?, startMs: Long, recovering: Boolean = false) {
         val target = episode ?: return
+        cancelLoad()
+        currentEpisode = target
+        pendingStartMs = startMs.coerceAtLeast(0L)
+        player.stop()
+        player.clearMediaItems()
         if (target.bvid.isBlank()) {
-            lastError = "该分集暂无可用音源"
-            loading = false
-            notifySnapshot()
+            failLoad("该分集暂无可用音源")
             return
+        }
+        loading = true
+        lastError = ""
+        if (!recovering) {
+            stallRetries = 0
+            player.playWhenReady = true
         }
         // 收藏夹队列的 cid 为 0，需先拉详情补全才能取流
         if (target.cid <= 0L) {
-            loading = true
-            lastError = ""
-            notifySnapshot()
-            BiliApi.fetchDetail(target.bvid, target.aid) { item, _, error ->
+            val gen = beginRequest("获取分集信息超时，请点击播放重试")
+            request = BiliApi.fetchDetail(target.bvid, target.aid) { item, _, error ->
                 handler.post {
-                    if (stopped) return@post
+                    if (!finishRequest(gen)) return@post
                     val cid = item?.cid ?: 0L
                     if (cid <= 0L) {
-                        loading = false
-                        lastError = error ?: "该分集暂无可用音源"
-                        notifySnapshot()
+                        failLoad(error ?: "该分集暂无可用音源")
                         return@post
                     }
                     val resolved = target.copy(cid = cid, cover = target.cover.ifBlank { item?.cover.orEmpty() })
@@ -309,30 +382,29 @@ internal class AudioPlaybackEngine(private val context: Context) {
                     if (idx >= 0) onlineQueue[idx] = resolved
                     val srcIdx = onlineSourceQueue.indexOfFirst { it.bvid == resolved.bvid }
                     if (srcIdx >= 0) onlineSourceQueue[srcIdx] = resolved
-                    loadOnline(resolved, startMs)
+                    currentEpisode = resolved
+                    fetchAudio(resolved)
+                    notifySnapshot()
                 }
             }
-            return
+        } else {
+            fetchAudio(target)
         }
-        request?.cancel()
-        val gen = ++generation
-        currentEpisode = target
-        loading = true
-        lastError = ""
         notifySnapshot()
+    }
+
+    private fun fetchAudio(target: UgcEpisode) {
+        val gen = beginRequest("获取在线音轨超时，请点击播放重试")
         request = BiliPlayUrl.fetchPlayUrlDetailed(
             target.bvid, target.cid, BiliPlayUrl.QUALITY_360,
             allowProgressiveFallback = false,
-            bypassCache = false
+            bypassCache = stallRetries > 0
         ) { stream, error, _ ->
             handler.post {
-                if (gen != generation || stopped) return@post
-                request = null
+                if (!finishRequest(gen)) return@post
                 val audio = stream?.let { BiliPlayUrl.selectAudioOnlyStream(it) }
                 if (audio == null) {
-                    loading = false
-                    lastError = error ?: "该视频暂无可用的在线音轨"
-                    notifySnapshot()
+                    failLoad(error ?: "该视频暂无可用的在线音轨")
                     return@post
                 }
                 val source = OnlinePlaybackSource.createAudioOnly(
@@ -347,14 +419,13 @@ internal class AudioPlaybackEngine(private val context: Context) {
                         .build()
                 )
                 if (source == null) {
-                    loading = false
-                    lastError = "音源构建失败"
-                    notifySnapshot()
+                    failLoad("音源构建失败")
                     return@post
                 }
-                val safeStart = startMs.coerceIn(0L, (audio.durationMs - 1L).coerceAtLeast(0L))
+                val safeStart = if (audio.durationMs > 0L) {
+                    pendingStartMs.coerceAtMost(audio.durationMs - 1L)
+                } else pendingStartMs
                 player.setMediaSource(source, safeStart)
-                player.playWhenReady = true
                 player.prepare()
                 pendingStartMs = 0L
                 notifySnapshot()
@@ -363,7 +434,18 @@ internal class AudioPlaybackEngine(private val context: Context) {
     }
 
     fun play() {
+        if (stopped) return
+        if (isOnline && player.mediaItemCount == 0 && request == null) {
+            loadOnline(currentEpisode, pendingStartMs)
+            return
+        }
+        if (lastError.isNotEmpty()) {
+            stallRetries = 0
+            lastError = ""
+            notifySnapshot()
+        }
         player.playWhenReady = true
+        if (request != null) return
         if (player.playbackState == Player.STATE_IDLE) player.prepare()
     }
 
@@ -374,10 +456,8 @@ internal class AudioPlaybackEngine(private val context: Context) {
 
     /** 用户离开音频页时彻底停止：清空媒体与队列，回到空闲态。 */
     fun stopPlayback() {
-        generation++
-        request?.cancel()
-        request = null
-        loading = false
+        cancelLoad()
+        pendingStartMs = 0L
         lastError = ""
         player.playWhenReady = false
         player.stop()
@@ -392,7 +472,11 @@ internal class AudioPlaybackEngine(private val context: Context) {
     }
 
     fun seekTo(positionMs: Long) {
-        player.seekTo(positionMs.coerceAtLeast(0L))
+        if (isOnline && player.mediaItemCount == 0) {
+            pendingStartMs = positionMs.coerceAtLeast(0L)
+        } else {
+            player.seekTo(positionMs.coerceAtLeast(0L))
+        }
     }
 
     fun playNext(auto: Boolean = false) {
@@ -556,7 +640,8 @@ internal class AudioPlaybackEngine(private val context: Context) {
 
     fun currentOnlineEpisode(): UgcEpisode? = currentEpisode
 
-    fun positionMs(): Long = player.currentPosition.coerceAtLeast(0L)
+    fun positionMs(): Long = if (isOnline && player.mediaItemCount == 0) pendingStartMs
+        else player.currentPosition.coerceAtLeast(0L)
 
     fun durationMs(): Long = player.duration.takeIf { it > 0L } ?: snapshot().durationMs
 
@@ -567,10 +652,7 @@ internal class AudioPlaybackEngine(private val context: Context) {
     /** 释放资源，仅在服务销毁时调用。 */
     fun release() {
         stopped = true
-        handler.removeCallbacks(stallWatchdog)
-        generation++
-        request?.cancel()
-        request = null
+        cancelLoad()
         handler.removeCallbacksAndMessages(null)
         listeners.clear()
         player.release()
@@ -599,7 +681,9 @@ internal class AudioPlaybackEngine(private val context: Context) {
     }
 
     private companion object {
-        /** 卡在 BUFFERING 多久后强制重试。 */
+        const val REQUEST_TIMEOUT_MS = 20_000L
+        const val MAX_STALL_RETRIES = 2
+        const val STABLE_PLAYBACK_MS = 30_000L
         const val STALL_TIMEOUT_MS = 20_000L
     }
 }

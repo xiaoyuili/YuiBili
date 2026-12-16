@@ -33,7 +33,9 @@ internal object DanmakuSettingsStore {
         val blockScroll: Boolean = false,
         val blockTop: Boolean = false,
         val blockBottom: Boolean = false,
-        val blockColor: Boolean = false
+        val blockColor: Boolean = false,
+        val hideDuplicates: Boolean = false,
+        val blockedWords: Set<String> = emptySet()
     ) {
         fun sanitized(): Snapshot = copy(
             opacity = sanitizeFloat(opacity, 0.85f, 0.15f, 1.0f),
@@ -65,12 +67,16 @@ internal object DanmakuSettingsStore {
             .putBoolean(KEY_BLOCK_TOP, s.blockTop)
             .putBoolean(KEY_BLOCK_BOTTOM, s.blockBottom)
             .putBoolean(KEY_BLOCK_COLOR, s.blockColor)
+            .putBoolean("deduplicate", s.hideDuplicates)
             .apply()
     }
 
     @Synchronized
     fun init(context: Context) {
-        if (appContext != null) return
+        if (appContext != null) {
+            refreshWords()
+            return
+        }
         val app = context.applicationContext
         appContext = app
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -83,8 +89,18 @@ internal object DanmakuSettingsStore {
             blockScroll = prefs.getBoolean(KEY_BLOCK_SCROLL, false),
             blockTop = prefs.getBoolean(KEY_BLOCK_TOP, false),
             blockBottom = prefs.getBoolean(KEY_BLOCK_BOTTOM, false),
-            blockColor = prefs.getBoolean(KEY_BLOCK_COLOR, false)
+            blockColor = prefs.getBoolean(KEY_BLOCK_COLOR, false),
+            hideDuplicates = prefs.getBoolean("deduplicate", false),
+            blockedWords = DanmakuWords.read(app).all
         ).sanitized()
+    }
+
+    fun refreshWords() {
+        val words = DanmakuWords.read(appContext ?: return).all
+        if (words != current.blockedWords) {
+            current = current.copy(blockedWords = words)
+            dispatchChanged(current)
+        }
     }
 
     fun snapshot(): Snapshot = current
@@ -107,7 +123,7 @@ internal object DanmakuSettingsStore {
     }
 
     fun resetToDefault(): Snapshot = update(debouncePersist = false) {
-        Snapshot(enabled = it.enabled)
+        Snapshot(enabled = it.enabled, blockedWords = it.blockedWords)
     }
 
     fun flushPersist() {

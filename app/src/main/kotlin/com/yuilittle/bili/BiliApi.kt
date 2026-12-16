@@ -53,7 +53,16 @@ data class VideoItem(
     /** 是否充电（付费）视频：仅接受接口明确给出的专属/付费标记，不以流时长比例猜测。 */
     val charge: Boolean = false,
     /** 历史记录观看进度（秒）：-1 表示已看完，0 表示未记录或刚开头，>0 为已观看秒数。 */
-    val watchProgressSec: Long = 0L
+    val watchProgressSec: Long = 0L,
+    val creators: List<VideoCreator> = emptyList()
+)
+
+data class VideoCreator(
+    val mid: Long,
+    val name: String,
+    val face: String,
+    val fans: Long?,
+    val officialType: Int
 )
 
 /** 判断评论/回复作者是否为视频 UP 主（服务端标记优先，其次按 mid 匹配）。 */
@@ -840,6 +849,7 @@ object BiliApi {
                 val decision = decideCommentCursor(CommentPageCursor(rawOffset, isEnd, firstCount, total))
                 request.ensureActive()
                 if (!BiliSessionStore.isCurrent(session)) throw IOException("账号已切换，请刷新评论")
+                BiliLinkTitle.warm(list)
                 val pageResult = CommentPage(
                     list, decision.nextOffset, decision.hasMore, decision.failureReason
                 )
@@ -903,6 +913,7 @@ object BiliApi {
                 }
                 val total = data.optJSONObject("page")?.optLong("count", -1L) ?: -1L
                 val more = if (total >= 0L) page * 20L < total else replies.length() >= 20
+                BiliLinkTitle.warm(items)
                 deliver(items, if (more) page + 1 else -1, null)
             } catch (error: Exception) {
                 if (request.isActive()) deliver(emptyList(), -1, readableError(error))
@@ -933,6 +944,10 @@ object BiliApi {
             while (keys.hasNext()) {
                 val key = keys.next()
                 val value = jump.optJSONObject(key) ?: continue
+                val title = (value.opt("title") as? String)?.trim().orEmpty()
+                if (title.isNotBlank() && title != key && title != "视频" && !CommentLinkParser.isSafeUrl(title)) {
+                    CommentLinkParser.videoId(key)?.let { BiliLinkTitle.rememberVideo(it, title) }
+                }
                 val url = value.optString("url").ifBlank { value.optString("pc_url") }
                 val normalized = normalizeUrl(url)
                 if (key.isNotBlank() && CommentLinkParser.isSafeUrl(normalized)) {
@@ -2329,6 +2344,7 @@ object BiliApi {
             aid = source.optLong("aid"),
             ownerMid = ownerObject?.optLong("mid", 0L) ?: 0L,
             ownerAvatar = normalizeUrl(ownerObject?.optString("face").orEmpty()),
+            creators = videoCreators(source),
             replyCount = stat?.optLong("reply", 0L)
                 ?: source.optLong("review", 0L),
             danmakuCount = stat?.optLong("danmaku", 0L)?.takeIf { it > 0L }
@@ -2340,6 +2356,30 @@ object BiliApi {
             season = normalizedSeason ?: season,
             charge = charge || (normalizedSeason?.episodes?.any { it.charge } == true)
         )
+    }
+
+    private fun videoCreators(source: JSONObject): List<VideoCreator> {
+        val staff = source.optJSONArray("staff") ?: return emptyList()
+        val owner = source.optJSONObject("owner")
+        val creatorsByMid = linkedMapOf<Long, VideoCreator>()
+        fun addCreator(user: JSONObject?) {
+            if (user == null) return
+            val mid = user.optLong("mid", 0L)
+            if (mid <= 0L) return
+            val previous = creatorsByMid[mid]
+            creatorsByMid[mid] = VideoCreator(
+                mid = mid,
+                name = (user.opt("name") as? String).orEmpty().ifBlank { previous?.name.orEmpty() },
+                face = normalizeUrl((user.opt("face") as? String).orEmpty()).ifBlank { previous?.face.orEmpty() },
+                fans = user.optLong("fans", -1L).takeIf { it >= 0L } ?: previous?.fans,
+                officialType = AvatarVerification.type(user) ?: previous?.officialType ?: -1
+            )
+        }
+        addCreator(owner)
+        for (index in 0 until staff.length()) {
+            addCreator(staff.optJSONObject(index))
+        }
+        return creatorsByMid.values.toList().takeIf { it.size > 1 }.orEmpty()
     }
 
     /** Read a Bilibili flag that may be encoded as boolean, integer 0/1, or string 0/1. */
